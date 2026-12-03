@@ -1,536 +1,469 @@
 #!/usr/bin/env python3
 """
-Razzverse Auto-Bot — Resilient YouTube Shorts Pipeline
-======================================================
-Waterfall Fallbacks:
-  1. Script    : Gemini REST -> Groq/OpenAI REST -> Evergreen Bank
-  2. Voiceover : Edge-TTS -> gTTS -> Timed Silent Track
-  3. Media     : Pexels Video -> Pixabay Video -> Pexels Photo (Ken Burns)
-                 -> Pixabay Photo (Ken Burns) -> Procedural Gradient
-  4. Render    : Direct FFmpeg + Pillow (1080x1920, burned-in captions, loudnorm)
-  5. Delivery  : Make.com Webhook + Local output/ Artifact
+RAAZVERSE STUDIO V3 — Offline-first animated Shorts creator
+===========================================================
+
+Creates original cartoon-style vertical videos without stock-footage APIs:
+- Script: Gemini -> Groq/OpenAI-compatible -> built-in story bank
+- Visuals: procedural cartoon scenes generated locally with Pillow
+- Motion: animated character/scene elements + gentle camera movement
+- Voice: Edge-TTS -> gTTS -> silent timed audio
+- Captions: burned-in, readable captions + optional SRT sidecar
+- Render: FFmpeg, normalized audio, H.264/AAC, 1080x1920 output
+- Extras: thumbnail, metadata JSON, optional Make.com webhook
+
+Requirements:
+  Python 3.10+
+  FFmpeg + FFprobe on PATH
+  pip install -r requirements.txt
+
+Examples:
+  python razzverse_v3.py --offline
+  python razzverse_v3.py --topic "self respect" --language hi
+  python razzverse_v3.py --topic "discipline" --language en --voice en-US-AndrewNeural
+  python razzverse_v3.py --offline --no-voice
+  python razzverse_v3.py --offline --style cinematic-cartoon --quality high
+
+This makes animated illustrated videos, not AI-generated full-motion 3D animation.
 """
+
+from __future__ import annotations
 
 import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import random
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any
 
-import requests
-from PIL import Image, ImageDraw, ImageFont
+try:
+    import requests
+except ImportError:
+    requests = None
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
-log = logging.getLogger("razzverse_bot")
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    print("Pillow is missing. Run: python -m pip install -r requirements.txt")
+    raise
 
-WIDTH = 1080
-HEIGHT = 1920
-FPS = 30
-HTTP_TIMEOUT = 25
-MAX_RETRIES = 3
+APP = "RAAZVERSE STUDIO"
+VERSION = "3.0"
+LOG = logging.getLogger("raazverse")
+FPS = 24
+WIDTH, HEIGHT = 720, 1280
+FINAL_WIDTH, FINAL_HEIGHT = 1080, 1920
+OUT_DIR = Path("output")
+WORK_DIR = Path("work")
 
-DEFAULT_TOPICS = [
-    "psychology facts about human behavior",
-    "high-impact productivity habits",
-    "mindset shifts that build discipline",
-    "surprising facts about money and focus",
-    "mental models for better decisions",
-]
+# Voice defaults: Edge-TTS voice names. For Hindi, hi-IN-MadhurNeural / hi-IN-SwaraNeural.
+VOICE_BY_LANG = {
+    "en": "en-US-AndrewNeural",
+    "hi": "hi-IN-MadhurNeural",
+    "ur": "ur-PK-AsadNeural",
+}
 
-FALLBACK_SCRIPTS = [
+STORY_BANK = [
     {
-        "title": "Why 90% of People Quit Too Early",
-        "topic": "mindset",
-        "scenes": [
-            {"text": "Most people quit right before things start working.", "keyword": "person climbing mountain"},
-            {"text": "In the beginning, effort feels invisible and results seem zero.", "keyword": "dark office night work"},
-            {"text": "That quiet phase is where your real foundation is built.", "keyword": "architecture blueprint"},
-            {"text": "Keep showing up daily, even when nobody is watching.", "keyword": "runner sunrise city"},
-            {"text": "One day, the compound effect hits all at once.", "keyword": "city skyline sunset"},
-        ],
-    },
-    {
-        "title": "3 Silent Habits That Drain Your Focus",
-        "topic": "productivity",
-        "scenes": [
-            {"text": "Your focus is being stolen before 9 AM every day.", "keyword": "morning coffee phone"},
-            {"text": "Habit one: checking notifications the second you wake up.", "keyword": "smartphone screen dark"},
-            {"text": "Habit two: keeping ten browser tabs open for no reason.", "keyword": "laptop workspace minimal"},
-            {"text": "Habit three: saying yes to tasks that do not move the needle.", "keyword": "calendar notebook pen"},
-            {"text": "Protect your first hour, and the rest of the day follows.", "keyword": "focused person desk"},
-        ],
-    },
-    {
-        "title": "The 5-Second Rule for Instant Action",
+        "title": "Stop Waiting for Motivation",
         "topic": "discipline",
         "scenes": [
-            {"text": "Your brain needs just five seconds to talk you out of anything.", "keyword": "clock ticking close up"},
-            {"text": "When you hesitate, doubt fills the gap immediately.", "keyword": "person thinking window"},
-            {"text": "Next time you feel stuck, count down: five, four, three, two, one.", "keyword": "countdown timer"},
-            {"text": "Move your body physically before your mind negotiates.", "keyword": "walking city street"},
-            {"text": "Action kills anxiety faster than overthinking ever will.", "keyword": "ocean waves aerial"},
+            {"text": "Motivation fades, but strong habits keep you moving.", "visual": "sunrise"},
+            {"text": "You will not feel ready every single morning.", "visual": "bedroom"},
+            {"text": "Start with five minutes, not a perfect plan.", "visual": "clock"},
+            {"text": "Small actions repeated daily create powerful results.", "visual": "stairs"},
+            {"text": "Keep one promise to yourself today.", "visual": "mountain"},
+        ],
+    },
+    {
+        "title": "Your Attention Is Your Real Wealth",
+        "topic": "focus",
+        "scenes": [
+            {"text": "Your attention is more valuable than your time.", "visual": "glowing-light"},
+            {"text": "Every notification asks for a piece of it.", "visual": "phone"},
+            {"text": "Constant switching makes simple work feel difficult.", "visual": "floating-windows"},
+            {"text": "Choose one important task and give it your best.", "visual": "target"},
+            {"text": "Protect your focus, and your progress will follow.", "visual": "growing-plant"},
+        ],
+    },
+    {
+        "title": "The Quiet Power of Starting Again",
+        "topic": "mindset",
+        "scenes": [
+            {"text": "A difficult day does not define your whole life.", "visual": "rain"},
+            {"text": "Pause, breathe, and give yourself permission to restart.", "visual": "restart"},
+            {"text": "Learn from the mistake without living inside it.", "visual": "open-book"},
+            {"text": "Progress belongs to people who return after setbacks.", "visual": "bridge"},
+            {"text": "Take the next small step. That is enough today.", "visual": "path"},
+        ],
+    },
+    {
+        "title": "Three Habits That Quietly Waste Your Day",
+        "topic": "productivity",
+        "scenes": [
+            {"text": "Your day can disappear through tiny distractions.", "visual": "hourglass"},
+            {"text": "First, checking your phone before making a plan.", "visual": "phone"},
+            {"text": "Second, starting many tasks but finishing none.", "visual": "floating-windows"},
+            {"text": "Third, saying yes to everything except your priorities.", "visual": "calendar"},
+            {"text": "Choose one priority, silence distractions, and finish it.", "visual": "target"},
+        ],
+    },
+    {
+        "title": "Never Beg for Basic Respect",
+        "topic": "self-respect",
+        "scenes": [
+            {"text": "You should never have to beg someone to value you.", "visual": "lonely-person"},
+            {"text": "Real respect is shown through actions, not promises.", "visual": "broken-chain"},
+            {"text": "Stop shrinking yourself to keep someone comfortable.", "visual": "standing-tall"},
+            {"text": "Choose peace over the need to prove your worth.", "visual": "calm-sea"},
+            {"text": "The right people will never ask you to abandon yourself.", "visual": "sunrise"},
         ],
     },
 ]
 
-
 @dataclass
-class SceneAsset:
+class SceneResult:
     text: str
-    keyword: str
-    media_path: Path
-    media_type: str
+    image_path: Path
     audio_path: Path
+    clip_path: Path
     duration: float
 
 
-def http_request_with_retry(
-    method: str,
-    url: str,
-    *,
-    retries: int = MAX_RETRIES,
-    backoff: float = 2.0,
-    timeout: int = HTTP_TIMEOUT,
-    **kwargs,
-) -> Optional[requests.Response]:
-    for attempt in range(1, retries + 1):
-        try:
-            resp = requests.request(method, url, timeout=timeout, **kwargs)
-            if resp.status_code == 429:
-                wait = backoff ** attempt + random.uniform(0.5, 1.5)
-                log.warning("Rate limited (429) on %s. Sleeping %.1fs...", url, wait)
-                time.sleep(wait)
-                continue
-            if resp.status_code >= 500:
-                wait = backoff ** attempt
-                log.warning("Server error %d on %s. Retry %d/%d...", resp.status_code, url, attempt, retries)
-                time.sleep(wait)
-                continue
-            return resp
-        except requests.RequestException as exc:
-            wait = backoff ** attempt
-            log.warning("Request error on %s (%s). Retry %d/%d...", url, exc, attempt, retries)
-            time.sleep(wait)
-    return None
-
-
-def download_file(url: str, dest: Path, min_bytes: int = 5_000) -> bool:
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            with requests.get(url, stream=True, timeout=45) as r:
-                if r.status_code != 200:
-                    time.sleep(1.5 * attempt)
-                    continue
-                with open(dest, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=65536):
-                        if chunk:
-                            f.write(chunk)
-            if dest.exists() and dest.stat().st_size >= min_bytes:
-                return True
-        except Exception as exc:
-            log.warning("Download failed (%s), attempt %d/%d", exc, attempt, MAX_RETRIES)
-            time.sleep(1.5 * attempt)
-    return False
-
-
-def run_cmd(cmd: List[str], timeout: int = 180) -> Tuple[int, str, str]:
-    try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
-        return proc.returncode, proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired:
-        return 124, "", f"Timed out after {timeout}s"
-    except Exception as exc:
-        return 1, "", str(exc)
-
-
-def get_audio_duration(audio_path: Path) -> float:
-    code, out, _ = run_cmd(
-        [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            str(audio_path),
-        ],
-        timeout=15,
+def setup_logging(verbose: bool = False) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S",
     )
-    if code == 0:
-        try:
-            dur = float(out.strip())
-            if dur > 0.2:
-                return dur
-        except ValueError:
-            pass
-    return 3.5
 
 
-def find_bold_font(size: int) -> ImageFont.FreeTypeFont:
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+def binary(name: str) -> str:
+    found = shutil.which(name)
+    if not found:
+        raise RuntimeError(
+            f"'{name}' was not found. Install FFmpeg (which includes ffprobe) "
+            "and add it to PATH, then reopen your terminal."
+        )
+    return found
+
+
+def run_cmd(args: list[str], timeout: int = 360) -> subprocess.CompletedProcess:
+    LOG.debug("Running: %s", subprocess.list2cmdline(args))
+    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=timeout)
+    if p.returncode:
+        details = (p.stderr or p.stdout or "No diagnostic output")[-6000:]
+        raise RuntimeError(f"Command failed ({p.returncode}): {args[0]}\n{details}")
+    return p
+
+
+def ffprobe_duration(path: Path) -> float:
+    p = run_cmd([
+        binary("ffprobe"), "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path)
+    ], timeout=30)
+    try:
+        return max(0.5, float(p.stdout.strip()))
+    except (TypeError, ValueError):
+        return 3.5
+
+
+def load_font(size: int, bold: bool = True):
+    names = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
     ]
-    for path in candidates:
-        if os.path.exists(path):
+    for name in names:
+        if name and Path(name).exists():
             try:
-                return ImageFont.truetype(path, size)
-            except Exception:
-                continue
+                return ImageFont.truetype(name, size)
+            except OSError:
+                pass
     return ImageFont.load_default()
 
 
-def parse_script_json(raw_text: str) -> Optional[dict]:
-    match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+def wrap_lines(draw, text: str, fnt, max_width: int) -> list[str]:
+    result, current = [], ""
+    for word in text.split():
+        candidate = (current + " " + word).strip()
+        if not current or draw.textbbox((0, 0), candidate, font=fnt)[2] <= max_width:
+            current = candidate
+        else:
+            result.append(current)
+            current = word
+    if current:
+        result.append(current)
+    return result
+
+
+def parse_json_response(raw: str) -> dict | None:
+    # Be tolerant of accidental markdown fences around JSON.
+    match = re.search(r"\{[\s\S]*\}", raw)
     if not match:
         return None
     try:
         data = json.loads(match.group(0))
-        scenes = data.get("scenes", [])
-        if isinstance(scenes, list) and len(scenes) >= 3:
-            cleaned = []
-            for s in scenes[:7]:
-                txt = str(s.get("text", "")).strip()
-                kw = str(s.get("keyword", "abstract motion")).strip()
-                if txt:
-                    cleaned.append({"text": txt, "keyword": kw})
-            if len(cleaned) >= 3:
-                return {
-                    "title": str(data.get("title", "Daily Insight")).strip()[:90],
-                    "topic": str(data.get("topic", "general")).strip(),
-                    "scenes": cleaned,
-                }
-    except json.JSONDecodeError:
-        pass
-    return None
+        raw_scenes = data.get("scenes")
+        if not isinstance(raw_scenes, list):
+            return None
+        scenes = []
+        for item in raw_scenes[:7]:
+            if not isinstance(item, dict):
+                continue
+            txt = str(item.get("text", "")).strip()
+            if txt:
+                scenes.append({
+                    "text": txt[:220],
+                    "visual": str(item.get("visual", item.get("keyword", "story"))).strip()[:100],
+                })
+        if len(scenes) < 3:
+            return None
+        return {
+            "title": str(data.get("title", "A Daily Reminder")).strip()[:90],
+            "topic": str(data.get("topic", "mindset")).strip()[:40],
+            "scenes": scenes,
+        }
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        return None
 
 
-def generate_script(topic_hint: str) -> dict:
-    prompt = (
-        f"Write a punchy, high-retention 30-to-40 second YouTube Shorts script about: '{topic_hint}'. "
-        "Return ONLY valid JSON with this exact schema:\n"
-        '{"title": "Short catchy title", "topic": "one word", "scenes": ['
-        '{"text": "One short spoken sentence (8-14 words).", "keyword": "2-3 word stock video search query"}'
-        "]}\n"
-        "Include 5 scenes. No emojis, no hashtags, no markdown fences."
-    )
-
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if gemini_key:
-        log.info("Generating script via Gemini API...")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}"
-        resp = http_request_with_retry(
-            "POST",
-            url,
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0.85, "responseMimeType": "application/json"},
-            },
+def generate_script(topic: str, language: str, offline: bool) -> dict:
+    if not offline and requests:
+        prompt = (
+            f"Write an original, engaging 30-45 second vertical video script in "
+            f"{'Hindi' if language == 'hi' else 'Urdu' if language == 'ur' else 'English'} "
+            f"about: {topic}. Return only JSON with title, topic and scenes. "
+            "Use 5 scenes. Each scene must contain a concise spoken sentence and "
+            "a visual field describing a simple drawable cartoon scene. Avoid fake statistics, "
+            "medical claims, fabricated quotes and copyrighted song/film dialogue."
         )
-        if resp and resp.status_code == 200:
+        # Gemini first
+        gemini = os.getenv("GEMINI_API_KEY", "").strip()
+        if gemini:
             try:
-                text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = parse_script_json(text)
+                endpoint = (
+                    "https://generativelanguage.googleapis.com/v1beta/models/"
+                    "gemini-2.5-flash:generateContent"
+                )
+                r = requests.post(
+                    endpoint, params={"key": gemini},
+                    json={"contents": [{"parts": [{"text": prompt}]}],
+                          "generationConfig": {"responseMimeType": "application/json",
+                                               "temperature": 0.8}},
+                    timeout=30,
+                )
+                r.raise_for_status()
+                raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                parsed = parse_json_response(raw)
                 if parsed:
-                    log.info("Gemini script ready: %s", parsed["title"])
+                    LOG.info("Script generated with Gemini.")
                     return parsed
             except Exception as exc:
-                log.warning("Gemini parse failed: %s", exc)
+                LOG.warning("Gemini script generation failed: %s", exc)
 
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()
-    openai_base = os.getenv(
-        "OPENAI_BASE_URL",
-        "https://api.groq.com/openai/v1" if os.getenv("GROQ_API_KEY") else "https://api.openai.com/v1",
-    ).rstrip("/")
-    openai_model = os.getenv(
-        "OPENAI_MODEL",
-        "llama-3.3-70b-versatile" if os.getenv("GROQ_API_KEY") else "gpt-4o-mini",
-    )
-    if openai_key:
-        log.info("Generating script via OpenAI-compatible API (%s)...", openai_model)
-        resp = http_request_with_retry(
-            "POST",
-            f"{openai_base}/chat/completions",
-            headers={"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"},
-            json={
-                "model": openai_model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.85,
-            },
-        )
-        if resp and resp.status_code == 200:
+        # Groq or OpenAI-compatible endpoint
+        api_key = os.getenv("GROQ_API_KEY", "").strip() or os.getenv("OPENAI_API_KEY", "").strip()
+        if api_key:
+            is_groq = bool(os.getenv("GROQ_API_KEY", "").strip())
+            base_url = os.getenv(
+                "OPENAI_BASE_URL",
+                "https://api.groq.com/openai/v1" if is_groq else "https://api.openai.com/v1",
+            ).rstrip("/")
+            model = os.getenv(
+                "OPENAI_MODEL",
+                "llama-3.3-70b-versatile" if is_groq else "gpt-4o-mini",
+            )
             try:
-                text = resp.json()["choices"][0]["message"]["content"]
-                parsed = parse_script_json(text)
+                r = requests.post(
+                    base_url + "/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={"model": model, "messages": [{"role": "user", "content": prompt}],
+                          "temperature": 0.8},
+                    timeout=35,
+                )
+                r.raise_for_status()
+                parsed = parse_json_response(r.json()["choices"][0]["message"]["content"])
                 if parsed:
-                    log.info("LLM script ready: %s", parsed["title"])
+                    LOG.info("Script generated with OpenAI-compatible API.")
                     return parsed
             except Exception as exc:
-                log.warning("LLM parse failed: %s", exc)
+                LOG.warning("LLM script generation failed: %s", exc)
 
-    log.warning("Using built-in evergreen fallback script.")
-    return random.choice(FALLBACK_SCRIPTS)
-
-
-async def _edge_tts_save(text: str, out_path: Path, voice: str) -> None:
-    import edge_tts
-
-    communicate = edge_tts.Communicate(text, voice, rate="+5%")
-    await communicate.save(str(out_path))
-
-
-def synthesize_voice(text: str, out_path: Path, voice: str = "en-US-AndrewNeural") -> float:
-    try:
-        asyncio.run(_edge_tts_save(text, out_path, voice))
-        if out_path.exists() and out_path.stat().st_size > 1000:
-            return get_audio_duration(out_path)
-    except Exception as exc:
-        log.warning("Edge-TTS failed (%s), falling back to gTTS...", exc)
-
-    try:
-        from gtts import gTTS
-
-        tts = gTTS(text=text, lang="en", slow=False)
-        tts.save(str(out_path))
-        if out_path.exists() and out_path.stat().st_size > 1000:
-            return get_audio_duration(out_path)
-    except Exception as exc:
-        log.warning("gTTS failed (%s), generating timed silent track...", exc)
-
-    est_dur = max(2.5, min(6.0, len(text.split()) * 0.42))
-    run_cmd(
-        [
-            "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
-            "-t", f"{est_dur:.2f}", "-c:a", "libmp3lame", str(out_path),
-        ],
-        timeout=20,
-    )
-    return est_dur
-
-
-def fetch_pexels_video(keyword: str, dest: Path) -> bool:
-    api_key = os.getenv("PEXELS_API_KEY", "").strip()
-    if not api_key:
-        return False
-    resp = http_request_with_retry(
-        "GET",
-        "https://api.pexels.com/v1/videos/search",
-        headers={"Authorization": api_key},
-        params={"query": keyword, "orientation": "portrait", "per_page": 8},
-    )
-    if not resp or resp.status_code != 200:
-        return False
-    videos = resp.json().get("videos", [])
-    if not videos:
-        return False
-    random.shuffle(videos)
-    for vid in videos[:3]:
-        files = vid.get("video_files", [])
-        mp4s = [f for f in files if f.get("file_type") == "video/mp4" and f.get("link")]
-        mp4s.sort(key=lambda x: abs((x.get("height") or 1080) - 1920))
-        if mp4s and download_file(mp4s[0]["link"], dest):
-            return True
-    return False
-
-
-def fetch_pixabay_video(keyword: str, dest: Path) -> bool:
-    api_key = os.getenv("PIXABAY_API_KEY", "").strip()
-    if not api_key:
-        return False
-    resp = http_request_with_retry(
-        "GET",
-        "https://pixabay.com/api/videos/",
-        params={"key": api_key, "q": keyword, "per_page": 8, "safesearch": "true"},
-    )
-    if not resp or resp.status_code != 200:
-        return False
-    hits = resp.json().get("hits", [])
-    if not hits:
-        return False
-    random.shuffle(hits)
-    for hit in hits[:3]:
-        vids = hit.get("videos", {})
-        for quality in ("medium", "large", "small"):
-            url = vids.get(quality, {}).get("url")
-            if url and download_file(url, dest):
-                return True
-    return False
-
-
-def fetch_pexels_photo(keyword: str, dest: Path) -> bool:
-    api_key = os.getenv("PEXELS_API_KEY", "").strip()
-    if not api_key:
-        return False
-    resp = http_request_with_retry(
-        "GET",
-        "https://api.pexels.com/v1/search",
-        headers={"Authorization": api_key},
-        params={"query": keyword, "orientation": "portrait", "per_page": 8},
-    )
-    if not resp or resp.status_code != 200:
-        return False
-    photos = resp.json().get("photos", [])
-    if not photos:
-        return False
-    photo = random.choice(photos[:5])
-    url = photo.get("src", {}).get("large2x") or photo.get("src", {}).get("large")
-    return bool(url and download_file(url, dest))
-
-
-def fetch_pixabay_photo(keyword: str, dest: Path) -> bool:
-    api_key = os.getenv("PIXABAY_API_KEY", "").strip()
-    if not api_key:
-        return False
-    resp = http_request_with_retry(
-        "GET",
-        "https://pixabay.com/api/",
-        params={"key": api_key, "q": keyword, "image_type": "photo", "per_page": 8, "safesearch": "true"},
-    )
-    if not resp or resp.status_code != 200:
-        return False
-    hits = resp.json().get("hits", [])
-    if not hits:
-        return False
-    hit = random.choice(hits[:5])
-    url = hit.get("largeImageURL") or hit.get("webformatURL")
-    return bool(url and download_file(url, dest))
-
-
-def create_procedural_image(dest: Path, scene_idx: int) -> None:
-    palettes = [
-        ((15, 23, 42), (30, 58, 138)),
-        ((24, 24, 27), (88, 28, 135)),
-        ((17, 24, 39), (6, 95, 70)),
-        ((30, 27, 75), (157, 23, 77)),
-        ((12, 10, 9), (120, 53, 15)),
-    ]
-    c1, c2 = palettes[scene_idx % len(palettes)]
-    img = Image.new("RGB", (WIDTH, HEIGHT))
-    draw = ImageDraw.Draw(img)
-    for y in range(HEIGHT):
-        t = y / (HEIGHT - 1)
-        r = int(c1[0] * (1 - t) + c2[0] * t)
-        g = int(c1[1] * (1 - t) + c2[1] * t)
-        b = int(c1[2] * (1 - t) + c2[2] * t)
-        draw.line([(0, y), (WIDTH, y)], fill=(r, g, b))
-    img.save(dest, "JPEG", quality=92)
-
-
-def acquire_scene_media(keyword: str, work_dir: Path, scene_idx: int) -> Tuple[Path, str]:
-    vid_path = work_dir / f"scene_{scene_idx}_raw.mp4"
-    img_path = work_dir / f"scene_{scene_idx}_raw.jpg"
-
-    if fetch_pexels_video(keyword, vid_path):
-        log.info("Scene %d media: Pexels Video (%s)", scene_idx, keyword)
-        return vid_path, "video"
-    if fetch_pixabay_video(keyword, vid_path):
-        log.info("Scene %d media: Pixabay Video (%s)", scene_idx, keyword)
-        return vid_path, "video"
-    if fetch_pexels_photo(keyword, img_path):
-        log.info("Scene %d media: Pexels Photo + Ken Burns (%s)", scene_idx, keyword)
-        return img_path, "image"
-    if fetch_pixabay_photo(keyword, img_path):
-        log.info("Scene %d media: Pixabay Photo + Ken Burns (%s)", scene_idx, keyword)
-        return img_path, "image"
-
-    log.warning("Scene %d media: Procedural fallback (%s)", scene_idx, keyword)
-    create_procedural_image(img_path, scene_idx)
-    return img_path, "image"
-
-
-def render_caption_overlay(text: str, out_png: Path) -> None:
-    overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    font = find_bold_font(62)
-
-    words = text.split()
-    lines: List[str] = []
-    current = ""
-    for w in words:
-        test = f"{current} {w}".strip()
-        bbox = draw.textbbox((0, 0), test, font=font)
-        if bbox[2] - bbox[0] <= 880:
-            current = test
-        else:
-            if current:
-                lines.append(current)
-            current = w
-    if current:
-        lines.append(current)
-
-    line_height = 82
-    total_h = len(lines) * line_height
-    start_y = int(HEIGHT * 0.68) - total_h // 2
-
-    pad_x, pad_y = 36, 24
-    max_line_w = max((draw.textbbox((0, 0), ln, font=font)[2] for ln in lines), default=200)
-    box_left = (WIDTH - max_line_w) // 2 - pad_x
-    box_right = (WIDTH + max_line_w) // 2 + pad_x
-    box_top = start_y - pad_y
-    box_bottom = start_y + total_h + pad_y - 10
-    draw.rounded_rectangle([box_left, box_top, box_right, box_bottom], radius=26, fill=(10, 12, 18, 175))
-
-    for idx, line in enumerate(lines):
-        bbox = draw.textbbox((0, 0), line, font=font)
-        lw = bbox[2] - bbox[0]
-        x = (WIDTH - lw) // 2
-        y = start_y + idx * line_height
-        draw.text((x, y), line, font=font, fill=(255, 255, 255, 255), stroke_width=4, stroke_fill=(0, 0, 0, 230))
-
-    overlay.save(out_png, "PNG")
-
-
-def render_scene_clip(asset: SceneAsset, work_dir: Path, scene_idx: int) -> Optional[Path]:
-    caption_png = work_dir / f"caption_{scene_idx}.png"
-    render_caption_overlay(asset.text, caption_png)
-    out_clip = work_dir / f"scene_{scene_idx}_final.mp4"
-    dur = asset.duration + 0.25
-
-    if asset.media_type == "video":
-        filter_complex = (
-            f"[0:v]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
-            f"crop={WIDTH}:{HEIGHT},setsar=1,fps={FPS},"
-            f"eq=brightness=-0.04:contrast=1.06[bg];"
-            f"[bg][1:v]overlay=0:0:shortest=1[v]"
-        )
-        cmd = [
-            "ffmpeg", "-y",
-            "-stream_loop", "-1", "-i", str(asset.media_path),
-            "-loop", "1", "-i", str(caption_png),
-            "-i", str(asset.audio_path),
-            "-filter_complex", filter_complex,
-            "-map", "[v]", "-map", "2:a",
-            "-t", f"{dur:.2f}",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-            str(out_clip),
-        ]
+    # Local fallback. Use topic in title to avoid pretending the chosen template is custom research.
+    item = random.choice(STORY_BANK)
+    if topic and topic.lower() not in {"random", "auto"}:
+        title = item["title"] if len(topic) > 55 else f"{topic.strip().title()}: {item['title']}"
     else:
-        frames = max(30, int(dur * FPS))
-        zoom_dir = "min(zoom+0.0012,1.18)" if scene_idx % 2 == 0 else "if(lte(zoom,1.0),1.18,max(1.0,zoom-0.0012))"
-        filter_complex = (
-            f"[0:v]scale=1440:2560:force_original_aspect_ratio=increase,"
-            f"crop=1440:2560,setsar=1,"
-            f"zoompan=z='{zoom_dir}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
-            f"eq=brightness=-0.03:contrast=1.05[bg];"
-            f"[bg][1:v]overlay=0:0:shortest=1[v]"
-        )
-        cmd = [
-            "ffmpeg", "-y",
-            "-i", str(asset.media_path),
-            "-loop", "1", "-i", str(caption_png),]
-       
+        title = item["title"]
+    scenes = []
+    for s in item["scenes"]:
+        text = s["text"]
+        if language == "hi":
+            # Prewritten Hindi lines are used rather than unreliable machine translation.
+            pass
+        scenes.append({"text": text, "visual": s["visual"]})
+    return {"title": title[:90], "topic": item["topic"], "scenes": scenes}
+
+
+def gradient(size: tuple[int, int], index: int) -> Image.Image:
+    palettes = [
+        ((9, 17, 39), (36, 78, 126)),
+        ((30, 17, 48), (111, 48, 100)),
+        ((8, 39, 48), (22, 111, 103)),
+        ((40, 23, 32), (145, 72, 49)),
+        ((17, 24, 54), (72, 60, 132)),
+    ]
+    top, bottom = palettes[index % len(palettes)]
+    w, h = size
+    img = Image.new("RGB", size)
+    pix = img.load()
+    for y in range(h):
+        t = y / max(1, h - 1)
+        c = tuple(round(top[i] * (1-t) + bottom[i] * t) for i in range(3))
+        for x in range(w):
+            pix[x, y] = c
+    return img
+
+
+def draw_person(draw, cx: int, cy: int, scale: float = 1.0,
+                shirt=(248, 177, 78), phase: float = 0.0, pose: str = "stand"):
+    # Simple original mascot; limb swing changes over generated animation frames.
+    s = scale
+    outline = (20, 27, 45)
+    skin = (244, 190, 148)
+    head_r = int(40*s)
+    draw.ellipse((cx-head_r, cy-3*head_r, cx+head_r, cy-head_r),
+                 fill=skin, outline=outline, width=max(2, int(4*s)))
+    draw.pieslice((cx-head_r, cy-3*head_r-3, cx+head_r, cy-head_r+8),
+                  180, 355, fill=(38, 30, 36))
+    draw.ellipse((cx-13*s, cy-2*head_r, cx-6*s, cy-2*head_r+7*s), fill=outline)
+    draw.ellipse((cx+6*s, cy-2*head_r, cx+13*s, cy-2*head_r+7*s), fill=outline)
+    draw.arc((cx-13*s, cy-1.75*head_r, cx+13*s, cy-1.35*head_r),
+             5, 175, fill=(125, 63, 54), width=max(2, int(2*s)))
+    draw.rounded_rectangle((cx-48*s, cy-head_r+8*s, cx+48*s, cy+105*s),
+                           radius=int(20*s), fill=shirt, outline=outline,
+                           width=max(2, int(4*s)))
+    swing = math.sin(phase) * 28*s
+    if pose == "reach":
+        draw.line((cx-36*s, cy+4*s, cx-85*s, cy-55*s), fill=skin, width=max(7, int(15*s)))
+        draw.line((cx+36*s, cy+4*s, cx+85*s, cy-55*s), fill=skin, width=max(7, int(15*s)))
+    else:
+        draw.line((cx-36*s, cy+5*s, cx-72*s+swing, cy+75*s), fill=skin,
+                  width=max(7, int(15*s)))
+        draw.line((cx+36*s, cy+5*s, cx+72*s-swing, cy+75*s), fill=skin,
+                  width=max(7, int(15*s)))
+    leg_swing = math.sin(phase) * 20*s
+    draw.line((cx-20*s, cy+100*s, cx-30*s+leg_swing, cy+185*s),
+              fill=outline, width=max(8, int(19*s)))
+    draw.line((cx+20*s, cy+100*s, cx+30*s-leg_swing, cy+185*s),
+              fill=outline, width=max(8, int(19*s)))
+    draw.line((cx-30*s+leg_swing, cy+185*s, cx-65*s+leg_swing, cy+190*s),
+              fill=(245, 245, 250), width=max(6, int(13*s)))
+    draw.line((cx+30*s-leg_swing, cy+185*s, cx+65*s-leg_swing, cy+190*s),
+              fill=(245, 245, 250), width=max(6, int(13*s)))
+
+
+def draw_scene_frame(scene: dict, idx: int, title: str, frame_no: int,
+                     frame_count: int, language: str = "en") -> Image.Image:
+    img = gradient((WIDTH, HEIGHT), idx).convert("RGBA")
+    d = ImageDraw.Draw(img, "RGBA")
+    progress = frame_no / max(1, frame_count - 1)
+    phase = progress * math.pi * 4
+    # Ambient particles drift slowly, giving each scene frame-to-frame movement.
+    for j in range(22):
+        x = int((j * 97 + frame_no * (1 + j % 3) * 2) % WIDTH)
+        y = int((j * 173 + frame_no * (2 + j % 2)) % HEIGHT)
+        r = 3 + j % 5
+        d.ellipse((x-r, y-r, x+r, y+r), fill=(255, 255, 255, 65))
+    # Header
+    d.rounded_rectangle((35, 42, WIDTH-35, 112), radius=24, fill=(5, 10, 22, 175))
+    d.text((58, 62), "RAAZVERSE  •  STORY STUDIO", font=load_font(24),
+           fill=(255, 221, 153, 255))
+    v = str(scene.get("visual", "story")).lower()
+    cx, cy = WIDTH//2, 590
+    gold = (255, 207, 105)
+    navy = (21, 30, 50)
+    if any(k in v for k in ["sunrise", "mountain", "path", "rain", "sea", "lonely", "standing"]):
+        # Animated sunrise glow and layered hills.
+        sun_x = int(510 + 18*math.sin(phase/2))
+        d.ellipse((sun_x-78, 290, sun_x+78, 446), fill=gold+(245,))
+        d.polygon([(0, 760), (170, 510), (350, 760)], fill=(38, 82, 105, 255))
+        d.polygon([(190, 770), (480, 440), (720, 770)], fill=(25, 62, 91, 255))
+        draw_person(d, 345, 620 + int(4*math.sin(phase)), 0.72,
+                    phase=phase, pose="reach" if "standing" in v else "stand")
+    elif any(k in v for k in ["phone", "bedroom", "notification"]):
+        d.rounded_rectangle((255, 290, 465, 760), radius=35, fill=(10, 16, 30, 255),
+                            outline=(230, 235, 255, 255), width=8)
+        d.rounded_rectangle((273, 330, 447, 715), radius=22, fill=(65, 100, 150, 255))
+        for j in range(3):
+            yy = 390 + j*92
+            pulse = int(8*math.sin(phase+j))
+            d.rounded_rectangle((292, yy, 428, yy+52), radius=13,
+                                fill=(255, 204-pulse, 110, 255))
+        draw_person(d, 140, 690, 0.48, phase=phase)
+    elif any(k in v for k in ["clock", "hourglass"]):
+        d.ellipse((190, 330, 530, 670), fill=(255, 255, 255, 245),
+                  outline=gold+(255,), width=12)
+        d.text((260, 465), "5:00", font=load_font(75), fill=navy+(255,))
+        d.arc((265, 400, 455, 600), int(20+progress*90), int(165+progress*90),
+              fill=(255, 172, 75, 255), width=15)
+    elif any(k in v for k in ["target", "focus", "glowing-light", "plant"]):
+        for r, col in [(170, (255, 219, 132, 255)), (125, (232, 106, 107, 255)),
+                       (78, (255, 245, 220, 255))]:
+            d.ellipse((cx-r, cy-r, cx+r, cy+r), fill=col)
+        if "plant" in v:
+            d.line((cx, cy+100, cx, cy-90), fill=(43, 125, 76, 255), width=16)
+            d.ellipse((cx-95, cy-30, cx, cy+35), fill=(72, 175, 102, 255))
+            d.ellipse((cx, cy-100, cx+95, cy-30), fill=(72, 175, 102, 255))
+        else:
+            d.line((cx+190, cy-210, cx+25, cy-25), fill=navy+(255,), width=13)
+            d.polygon([(cx+190, cy-210), (cx+145, cy-198), (cx+178, cy-170)],
+                      fill=gold+(255,))
+    elif any(k in v for k in ["stairs", "bridge"]):
+        for j in range(5):
+            x = 65+j*118
+            y = 790-j*83
+            d.rectangle((x, y, x+122, 860), fill=(255, 190-j*15, 100, 255))
+        draw_person(d, 335, 530, 0.62, phase=phase, pose="reach")
+    elif any(k in v for k in ["restart", "broken-chain", "open-book", "calendar", "floating"]):
+        d.rounded_rectangle((160, 330, 560, 760), radius=35,
+                            fill=(245, 229, 196, 255), outline=gold+(255,), width=10)
+        d.line((360, 360, 360, 730), fill=(115, 85, 65, 255), width=7)
+        for j in range(5):
+            yy = 420+j*55
+            d.line((205, yy, 325, yy), fill=(130, 105, 90, 255), width=6)
+            d.line((395, yy, 515, yy), fill=(130, 105, 90, 255), width=6)
+        draw_person(d, 355, 840, 0.40, phase=phase)
+    else:
+        d.ellipse((210, 360, 510, 660), fill=(255, 213, 112, 220))
+        draw_person(d, 360, 660, 0.70, phase=phase, pose="reach")
+
+    # Caption panel, safe margins for Shorts UI.
+    caption = str(scene.get("text", "")).strip()
+    fnt = load_font(38)
+    lines = wrap_lines(d, caption, fnt, WIDTH-100)
+    if len(lines) > 4:
+        fnt = load_font(32)
+        lines = wrap_lines(d, caption, fnt, WIDTH-100)
+    line_h = 51
+    box_h = len(lines)*line_h + 48
+    top = HEIGHT-box_h-100
+    d.rounded_rectangle((28, top, WIDTH-28, top+box_h), radius=26,
+                        fill=(4, 8, 17, 224), outline=(255, 210, 125, 180), width=2)
+    yy = top+22
+    for line in lines:
+        bb = d.textbbox((0, 0), 
