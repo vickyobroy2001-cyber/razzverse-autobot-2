@@ -243,7 +243,7 @@ def parse_json_response(raw: str) -> dict | None:
         }
     except (json.JSONDecodeError, TypeError, AttributeError):
         return None
-      def generate_script(topic: str, language: str, offline: bool) -> dict:
+    def generate_script(topic: str, language: str, offline: bool) -> dict:
     if not offline and requests:
         prompt = (
             f"Write an original, engaging 30-45 second vertical video script in "
