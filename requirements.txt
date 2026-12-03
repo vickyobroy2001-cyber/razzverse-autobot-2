@@ -19,4 +19,9 @@ requests
 Pillow
 moviepy
 imageio-ffmpeg
+requests>=2.31.0
+edge-tts>=6.1.12
+gTTS>=2.5.1
+Pillow>=10.0.0
+
 
