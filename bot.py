@@ -18,11 +18,11 @@ Requirements:
   pip install -r requirements.txt
 
 Examples:
-python razzverse_v3.py --offline
-python razzverse_v3.py --topic "self respect" --language hi
-python razzverse_v3.py --topic "discipline" --language en --voice en-US-AndrewNeural
-python razzverse_v3.py --offline --no-voice
-python razzverse_v3.py --offline --style cinematic-cartoon --quality high
+  python bot.py --offline
+  python bot.py --topic "self respect" --language hi
+  python bot.py --topic "discipline" --language en --voice en-US-AndrewNeural
+  python bot.py --offline --no-voice
+  python bot.py --offline --style cinematic-cartoon --quality high
 
 This makes animated illustrated videos, not AI-generated full-motion 3D animation.
 """
@@ -175,7 +175,7 @@ def run_cmd(args: list[str], timeout: int = 360) -> subprocess.CompletedProcess:
 def ffprobe_duration(path: Path) -> float:
     p = run_cmd([
         binary("ffprobe"), "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", str(path)
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path),
     ], timeout=30)
     try:
         return max(0.5, float(p.stdout.strip()))
@@ -243,7 +243,9 @@ def parse_json_response(raw: str) -> dict | None:
         }
     except (json.JSONDecodeError, TypeError, AttributeError):
         return None
-    def generate_script(topic: str, language: str, offline: bool) -> dict:
+
+
+def generate_script(topic: str, language: str, offline: bool) -> dict:
     if not offline and requests:
         prompt = (
             f"Write an original, engaging 30-45 second vertical video script in "
@@ -351,17 +353,12 @@ def gradient(size: tuple[int, int], index: int) -> Image.Image:
     ]
     top, bottom = palettes[index % len(palettes)]
     w, h = size
-    img = Image.new("RGB", size)
-    pix = img.load()
-    for y in range(h):
-        t = y / max(1, h - 1)
-        c = tuple(
-            round(top[i] * (1 - t) + bottom[i] * t)
-            for i in range(3)
-        )
-        for x in range(w):
-            pix[x, y] = c
-    return img
+    strip = Image.new("RGB", (1, h))
+    strip.putdata([
+        tuple(round(top[i] * (1 - y / max(1, h - 1)) + bottom[i] * (y / max(1, h - 1))) for i in range(3))
+        for y in range(h)
+    ])
+    return strip.resize((w, h), Image.Resampling.NEAREST)
 
 
 def draw_person(
@@ -464,7 +461,7 @@ def draw_scene_frame(
         x = int((j * 97 + frame_no * (1 + j % 3) * 2) % WIDTH)
         y = int((j * 173 + frame_no * (2 + j % 2)) % HEIGHT)
         r = 3 + j % 5
-        d.ellipse((x-r, y-r, x+r, y+r), fill=(255, 255, 255, 65))
+        d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255, 65))
 
     d.rounded_rectangle(
         (35, 42, WIDTH - 35, 112),
@@ -539,7 +536,7 @@ def draw_scene_frame(
             (125, (232, 106, 107, 255)),
             (78, (255, 245, 220, 255)),
         ]:
-            d.ellipse((cx-r, cy-r, cx+r, cy+r), fill=col)
+            d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=col)
 
         if "plant" in v:
             d.line(
@@ -585,7 +582,7 @@ def draw_scene_frame(
         )
         d.line((360, 360, 360, 730), fill=(115, 85, 65, 255), width=7)
         for j in range(5):
-            yy = 420 + j * 55
+          yy = 420 + j * 55
             d.line((205, yy, 325, yy), fill=(130, 105, 90, 255), width=6)
             d.line((395, yy, 515, yy), fill=(130, 105, 90, 255), width=6)
         draw_person(d, 355, 840, 0.40, phase=phase)
@@ -593,7 +590,8 @@ def draw_scene_frame(
     else:
         d.ellipse((210, 360, 510, 660), fill=(255, 213, 112, 220))
         draw_person(d, 360, 660, 0.70, phase=phase, pose="reach")
-          caption = str(scene.get("text", "")).strip()
+
+    caption = str(scene.get("text", "")).strip()
     fnt = load_font(38)
     lines = wrap_lines(d, caption, fnt, WIDTH - 100)
     if len(lines) > 4:
@@ -826,7 +824,9 @@ def normalize_and_export(
         "-movflags", "+faststart",
         str(final),
     ], timeout=900)
-  def send_webhook(video: Path, title: str) -> None:
+
+
+def send_webhook(video: Path, title: str) -> None:
     url = os.getenv("MAKE_WEBHOOK_URL", "").strip()
     if not url:
         return
@@ -885,6 +885,14 @@ def main() -> int:
         help="fast = quicker render; high = higher quality",
     )
     parser.add_argument(
+        "--style", default="cinematic-cartoon",
+        help="Visual style preset",
+    )
+    parser.add_argument(
+        "--output-dir", default=str(OUT_DIR),
+        help="Directory where final video and assets will be saved",
+    )
+    parser.add_argument(
         "--keep-work", action="store_true",
         help="Keep temporary frames and clips",
     )
@@ -896,7 +904,8 @@ def main() -> int:
     binary("ffmpeg")
     binary("ffprobe")
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
     WORK_DIR.mkdir(parents=True, exist_ok=True)
 
     voice = args.voice or VOICE_BY_LANG[args.language]
@@ -989,7 +998,7 @@ def main() -> int:
             script["title"],
         ).strip("_")[:55] or "short"
 
-        final = OUT_DIR / f"{stamp}_{safe_title}.mp4"
+        final = out_dir / f"{stamp}_{safe_title}.mp4"
 
         normalize_and_export(
             joined,
@@ -1013,9 +1022,8 @@ def main() -> int:
             scenes[0],
             script["title"],
             thumbnail,
-        )
-
-        metadata.write_text(
+)
+      metadata.write_text(
             json.dumps(
                 {
                     "title": script["title"],
@@ -1098,3 +1106,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+    
