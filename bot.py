@@ -532,5 +532,5 @@ def render_scene_clip(asset: SceneAsset, work_dir: Path, scene_idx: int) -> Opti
         cmd = [
             "ffmpeg", "-y",
             "-i", str(asset.media_path),
-            "-loop", "1", "-i", str(caption_png),
-  
+            "-loop", "1", "-i", str(caption_png),]
+       
