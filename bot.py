@@ -406,7 +406,19 @@ def create_animated_scene(scene: dict, idx: int, title: str, folder: Path, durat
         frame = draw_scene_frame(scene, idx, title, frame_no, frame_count)
         frame.save(frames_dir / f"frame_{frame_no:05d}.jpg", "JPEG", quality=jpg_q, optimize=True)
     return frames_dir
-  async def edge_tts_save(text: str, path: Path, voice: str, rate: str) -> bool:
+async def edge_tts_save(text: str, path: Path, voice: str, rate: str) -> bool:
+    try:
+        import edge_tts
+        await edge_tts.Communicate(
+            text,
+            voice,
+            rate=rate
+        ).save(str(path))
+        return path.exists() and path.stat().st_size > 1000
+    except Exception as exc:
+        LOG.warning("Edge-TTS unavailable: %s", exc)
+        return False
+    
     try:
         import edge_tts
         await edge_tts.Communicate(text, voice, rate=rate).save(str(path))
