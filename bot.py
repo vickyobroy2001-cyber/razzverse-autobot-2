@@ -1,886 +1,536 @@
 #!/usr/bin/env python3
 """
-Razzverse MASTER v2 - Real Moving Stock Video + Auto Thumbnail + Daily Kids Rhymes Edition
+Razzverse Auto-Bot — Resilient YouTube Shorts Pipeline
+======================================================
+Waterfall Fallbacks:
+  1. Script    : Gemini REST -> Groq/OpenAI REST -> Evergreen Bank
+  2. Voiceover : Edge-TTS -> gTTS -> Timed Silent Track
+  3. Media     : Pexels Video -> Pixabay Video -> Pexels Photo (Ken Burns)
+                 -> Pixabay Photo (Ken Burns) -> Procedural Gradient
+  4. Render    : Direct FFmpeg + Pillow (1080x1920, burned-in captions, loudnorm)
+  5. Delivery  : Make.com Webhook + Local output/ Artifact
 """
-import os, re, sys, math, json, time, wave, array, random, shutil, asyncio, logging, subprocess, urllib.parse
-from io import BytesIO
-from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional, Tuple
+
 import requests
-from PIL import Image, ImageDraw, ImageFont, ImageEnhance
+from PIL import Image, ImageDraw, ImageFont
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("razzverse-v2")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+log = logging.getLogger("razzverse_bot")
 
-W, H, FPS = 1080, 1920, 24
-DEFAULT_WEBHOOK = "https://hook.us2.make.com/dvt7x9d1fceu5vbr43snt0w8tyysw0dg"
-OUT_VIDEO = "razzverse_short.mp4"
-OUT_THUMB = "thumbnail.jpg"
-OUT_AUDIO = "voice.mp3"
-OUT_BGM = "bgm.wav"
-OUT_META = "metadata.json"
-UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+WIDTH = 1080
+HEIGHT = 1920
+FPS = 30
+HTTP_TIMEOUT = 25
+MAX_RETRIES = 3
 
-# Niche 0 & 1 = Daily Two Types of Nursery Rhymes | Niche 2-6 = Original Razzverse Niches
-NICHES = [
+DEFAULT_TOPICS = [
+    "psychology facts about human behavior",
+    "high-impact productivity habits",
+    "mindset shifts that build discipline",
+    "surprising facts about money and focus",
+    "mental models for better decisions",
+]
+
+FALLBACK_SCRIPTS = [
     {
-        "id": "rhyme_hindi",
-        "name": "Hindi Kids Nursery Rhyme & Action Song (मज़ेदार हिंदी बालगीत)",
-        "is_kids": True,
-        "lang": "hi",
+        "title": "Why 90% of People Quit Too Early",
+        "topic": "mindset",
+        "scenes": [
+            {"text": "Most people quit right before things start working.", "keyword": "person climbing mountain"},
+            {"text": "In the beginning, effort feels invisible and results seem zero.", "keyword": "dark office night work"},
+            {"text": "That quiet phase is where your real foundation is built.", "keyword": "architecture blueprint"},
+            {"text": "Keep showing up daily, even when nobody is watching.", "keyword": "runner sunrise city"},
+            {"text": "One day, the compound effect hits all at once.", "keyword": "city skyline sunset"},
+        ],
     },
     {
-        "id": "rhyme_english",
-        "name": "English Nursery Rhyme, Counting & Animal Learning Song",
-        "is_kids": True,
-        "lang": "en",
+        "title": "3 Silent Habits That Drain Your Focus",
+        "topic": "productivity",
+        "scenes": [
+            {"text": "Your focus is being stolen before 9 AM every day.", "keyword": "morning coffee phone"},
+            {"text": "Habit one: checking notifications the second you wake up.", "keyword": "smartphone screen dark"},
+            {"text": "Habit two: keeping ten browser tabs open for no reason.", "keyword": "laptop workspace minimal"},
+            {"text": "Habit three: saying yes to tasks that do not move the needle.", "keyword": "calendar notebook pen"},
+            {"text": "Protect your first hour, and the rest of the day follows.", "keyword": "focused person desk"},
+        ],
     },
     {
-        "id": "brain_puzzle",
-        "name": "Brain Puzzles, Detective Riddles & IQ Mind Training",
-        "is_kids": False,
-        "lang": "hi",
-    },
-    {
-        "id": "psychology",
-        "name": "Psychology & Dark Mind Tricks",
-        "is_kids": False,
-        "lang": "hi",
-    },
-    {
-        "id": "dark_history",
-        "name": "Dark History & Untold Mysteries",
-        "is_kids": False,
-        "lang": "hi",
-    },
-    {
-        "id": "science_facts",
-        "name": "Bizarre Science & Shocking Facts",
-        "is_kids": False,
-        "lang": "hi",
-    },
-    {
-        "id": "success_laws",
-        "name": "Success, Money & Power Laws",
-        "is_kids": False,
-        "lang": "hi",
+        "title": "The 5-Second Rule for Instant Action",
+        "topic": "discipline",
+        "scenes": [
+            {"text": "Your brain needs just five seconds to talk you out of anything.", "keyword": "clock ticking close up"},
+            {"text": "When you hesitate, doubt fills the gap immediately.", "keyword": "person thinking window"},
+            {"text": "Next time you feel stuck, count down: five, four, three, two, one.", "keyword": "countdown timer"},
+            {"text": "Move your body physically before your mind negotiates.", "keyword": "walking city street"},
+            {"text": "Action kills anxiety faster than overthinking ever will.", "keyword": "ocean waves aerial"},
+        ],
     },
 ]
 
-FALLBACK_SCRIPTS = {
-    "rhyme_hindi": {
-        "title": "Chuk Chuk Chali Railgaadi! 🚂 Fun Hindi Kids Rhyme #kids #rhymes #shorts",
-        "thumb_text": "CHUK CHUK RAIL!",
-        "caption": "Bacchon ke liye mazedaar naya Hindi Balgeet! 🚂✨ Like aur Subscribe karein! #hindirhymes #nurseryrhymes #kidssongs #balgeet #shorts",
-        "voiceover": (
-            "छुक छुक करती रेल चली, रंग बिरंगी खेल चली! "
-            "आगे इंजन सीटी मारे, पीछे डिब्बे नाचें सारे! "
-            "पप्पू बंदर बैठा आगे, हाथी राजा पीछे भागे! "
-            "हरा सिग्नल जब है आता, इंजन झट से दौड़ लगाता! "
-            "लाल बत्ती पर रुकती गाड़ी, हँसती खेलती दुनिया सारी! "
-            "बोलो बच्चों छुक छुक छुक, चलो चलें हम घूमने सब!"
-        ),
-        "search_terms": [
-            "colorful toy train kids",
-            "happy children playing",
-            "cute monkey animal",
-            "baby elephant walking",
-            "colorful balloons kids",
-            "children laughing park",
-        ],
-    },
-    "rhyme_english": {
-        "title": "Jump & Count 1 to 5! 🐰 Fun Animal Nursery Rhyme #nurseryrhymes #kids #shorts",
-        "thumb_text": "COUNT 1 TO 5!",
-        "caption": "Sing, jump, and count from 1 to 5 with cute animals! 🐰🎵 #nurseryrhymes #kidssongs #learning #preschool #shorts",
-        "voiceover": (
-            "One little bunny hopping in the sun, clap your hands and let us have some fun! "
-            "Two yellow ducklings swimming in the pond, quack quack quack all day long! "
-            "Three happy puppies wagging every tail, running down the sunny garden trail! "
-            "Four bright butterflies dancing in the sky, flapping pretty wings way up high! "
-            "Five shining stars twinkling in the night, count with me, one two three four five!"
-        ),
-        "search_terms": [
-            "cute bunny rabbit hopping",
-            "yellow ducklings swimming",
-            "happy puppies playing grass",
-            "colorful butterfly flying",
-            "twinkling night stars sky",
-            "happy kids clapping hands",
-        ],
-    },
-    "default": {
-        "title": "Sirf 1% Genius Hi Ye Paheli Suljha Sakte Hain! 🧠 #shorts #razzverse",
-        "thumb_text": "1% GENIUS TEST!",
-        "caption": "Kya aapne sahi jawab pakda? Comment mein batao! 🧠🔥 #razzverse #paheli #riddles #iqtest #shorts",
-        "voiceover": (
-            "सिर्फ एक प्रतिशत जीनियस ही इस जासूसी पहेली का सही जवाब दे सकते हैं! ध्यान से सुनो। "
-            "एक अमीर आदमी अपने घर में मृत पाया गया। पुलिस ने तीन लोगों से पूछताछ की। "
-            "रसोइए ने कहा वो नाश्ता बना रहा था। माली ने कहा वो पौधों को पानी दे रहा था। "
-            "और नौकरानी ने कहा वो रविवार की सुबह डाक बॉक्स से चिट्ठियाँ ला रही थी। "
-            "जासूस ने तुरंत नौकरानी को गिरफ्तार कर लिया! बताओ क्यों? "
-            "सोचो... तीन, दो, एक! क्योंकि रविवार को डाक नहीं आती! क्या आपने सही पहचाना? कमेंट करो!"
-        ),
-        "search_terms": [
-            "detective mystery night",
-            "glowing brain technology",
-            "magnifying glass clues",
-            "vintage mailbox rain",
-            "clock ticking macro",
-            "shocked person thinking",
-        ],
-    },
-}
+
+@dataclass
+class SceneAsset:
+    text: str
+    keyword: str
+    media_path: Path
+    media_type: str
+    audio_path: Path
+    duration: float
 
 
-def ffmpeg_exe():
+def http_request_with_retry(
+    method: str,
+    url: str,
+    *,
+    retries: int = MAX_RETRIES,
+    backoff: float = 2.0,
+    timeout: int = HTTP_TIMEOUT,
+    **kwargs,
+) -> Optional[requests.Response]:
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.request(method, url, timeout=timeout, **kwargs)
+            if resp.status_code == 429:
+                wait = backoff ** attempt + random.uniform(0.5, 1.5)
+                log.warning("Rate limited (429) on %s. Sleeping %.1fs...", url, wait)
+                time.sleep(wait)
+                continue
+            if resp.status_code >= 500:
+                wait = backoff ** attempt
+                log.warning("Server error %d on %s. Retry %d/%d...", resp.status_code, url, attempt, retries)
+                time.sleep(wait)
+                continue
+            return resp
+        except requests.RequestException as exc:
+            wait = backoff ** attempt
+            log.warning("Request error on %s (%s). Retry %d/%d...", url, exc, attempt, retries)
+            time.sleep(wait)
+    return None
+
+
+def download_file(url: str, dest: Path, min_bytes: int = 5_000) -> bool:
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            with requests.get(url, stream=True, timeout=45) as r:
+                if r.status_code != 200:
+                    time.sleep(1.5 * attempt)
+                    continue
+                with open(dest, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
+            if dest.exists() and dest.stat().st_size >= min_bytes:
+                return True
+        except Exception as exc:
+            log.warning("Download failed (%s), attempt %d/%d", exc, attempt, MAX_RETRIES)
+            time.sleep(1.5 * attempt)
+    return False
+
+
+def run_cmd(cmd: List[str], timeout: int = 180) -> Tuple[int, str, str]:
     try:
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        return shutil.which("ffmpeg") or "ffmpeg"
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"Timed out after {timeout}s"
+    except Exception as exc:
+        return 1, "", str(exc)
 
 
-def get_audio_duration(exe, path):
-    p = subprocess.run([exe, "-hide_banner", "-i", path], capture_output=True, text=True, errors="replace")
-    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", p.stderr)
-    return (int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))) if m else 35.0
-
-
-def build_prompt(niche):
-    nid = niche["id"]
-    if nid == "rhyme_hindi":
-        topics = [
-            "a playful wooden toy horse galloping through a village fair",
-            "a colorful chuk-chuk toy train with funny animals",
-            "dancing raindrops, paper boats, and happy peacocks",
-            "a twinkling moon, stars, and a sleepy little kitten",
-            "a cheerful little fish swimming in a sparkling river",
-            "a friendly elephant and a naughty monkey eating mangoes",
-        ]
-        topic = random.choice(topics)
-        return f"""Write a 100% ORIGINAL, super catchy 35-second Hindi Nursery Rhyme (Balgeet) for young kids about: {topic}.
-Do NOT copy any existing movie song or copyrighted lyrics. Invent fresh, simple, bouncy rhyming lines in Devanagari Hindi (about 65-85 words) that kids love to repeat. No emojis inside voiceover.
-Provide 6 joyful, concrete English 'search_terms' (2-3 words each) that will find bright real-life or animated stock videos on Pexels/Pixabay (e.g., "happy puppy playing", "colorful balloons", "cute horse running").
-Provide 'thumb_text': 2 to 4 short punchy ALL-CAPS Hinglish words for the video thumbnail (e.g., "NANHA GHODA!").
-Return ONLY valid JSON:
-{{"title": "Catchy Hinglish Kids Rhyme Title #hindirhymes #shorts", "thumb_text": "SHORT HOOK!", "voiceover": "Original Hindi rhyme...", "caption": "Fun description with 5 kids hashtags", "search_terms": ["term1","term2","term3","term4","term5","term6"]}}"""
-
-    if nid == "rhyme_english":
-        topics = [
-            "counting 1 to 5 with cute jumping animals",
-            "learning rainbow colors with fruits and balloons",
-            "happy animal sounds on a sunny farm",
-            "wheels, boats, and airplanes zooming around",
-            "brushing teeth and getting ready with a smile",
-            "twinkling stars, sun, and fluffy clouds",
-        ]
-        topic = random.choice(topics)
-        return f"""Write a 100% ORIGINAL, joyful 35-second English Nursery Rhyme & learning song for toddlers about: {topic}.
-Use simple, bouncy rhyming couplets (about 65-85 words). No emojis inside voiceover.
-Provide 6 vivid English 'search_terms' (2-3 words each) that match bright kids/animal/nature stock videos on Pexels/Pixabay.
-Provide 'thumb_text': 2 to 4 short punchy ALL-CAPS English words for the thumbnail (e.g., "COUNT WITH ME!").
-Return ONLY valid JSON:
-{{"title": "Catchy English Kids Song Title #nurseryrhymes #shorts", "thumb_text": "SHORT HOOK!", "voiceover": "Original English rhyme...", "caption": "Fun description with 5 kids hashtags", "search_terms": ["term1","term2","term3","term4","term5","term6"]}}"""
-
-    is_puzzle = (nid == "brain_puzzle")
-    style = (
-        "Write an interactive detective riddle / IQ test with a 3-second hook ('सिर्फ 1% जीनियस ही...'), clues, a 3-2-1 countdown, and a clever reveal."
-        if is_puzzle else
-        "Start with a 3-second shocking hook, fast pacing, and end with a mind-blowing twist."
+def get_audio_duration(audio_path: Path) -> float:
+    code, out, _ = run_cmd(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(audio_path),
+        ],
+        timeout=15,
     )
-    return f"""You are a viral YouTube Shorts creator for 'Razzverse'. Niche: {niche['name']}.
-{style}
-Write 'voiceover' in natural spoken Hindi (Devanagari script, ~90 words, no emojis/hashtags inside voiceover).
-Provide 6 cinematic English 'search_terms' (2-3 words each) that match stock video clips on Pexels/Pixabay.
-Provide 'thumb_text': 2 to 4 short punchy ALL-CAPS Hinglish words for the thumbnail.
-Return ONLY valid JSON:
-{{"title": "Catchy Hinglish Title #shorts #razzverse", "thumb_text": "SHORT HOOK!", "voiceover": "Spoken Hindi script...", "caption": "Engaging caption with 5 hashtags", "search_terms": ["term1","term2","term3","term4","term5","term6"]}}"""
+    if code == 0:
+        try:
+            dur = float(out.strip())
+            if dur > 0.2:
+                return dur
+        except ValueError:
+            pass
+    return 3.5
 
 
-def get_script(niche):
-    fallback = FALLBACK_SCRIPTS.get(niche["id"], FALLBACK_SCRIPTS["default"])
-    raw_key = os.environ.get("GEMINI_API_KEY", "")
-    m = re.search(r"AIza[0-9A-Za-z\-_]{35}", raw_key)
-    key = m.group(0) if m else raw_key.strip()
-    if not key:
-        log.warning("GEMINI_API_KEY missing; using fallback script.")
-        return fallback
-
-    prompt = build_prompt(niche)
-    try:
-        from google import genai
-        client = genai.Client(api_key=key)
-        for model in ["gemini-2.5-flash", "gemini-2.0-flash"]:
+def find_bold_font(size: int) -> ImageFont.FreeTypeFont:
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "C:/Windows/Fonts/arialbd.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
             try:
-                log.info("Generating script via %s for [%s]...", model, niche["id"])
-                res = client.models.generate_content(
-                    model=model,
-                    contents=prompt,
-                    config={"response_mime_type": "application/json"},
-                )
-                t = re.sub(r"^```(?:json)?\s*|\s*```$", "", (res.text or "").strip(), flags=re.MULTILINE).strip()
-                d = json.loads(t[t.find("{"):t.rfind("}") + 1])
-                voice = re.sub(r"[#*_`~<>\[\]{}|]", "", str(d.get("voiceover") or "")).strip()
-                terms = [str(x).strip() for x in (d.get("search_terms") or []) if str(x).strip()][:6]
-                while len(terms) < 6:
-                    terms.append(fallback["search_terms"][len(terms) % len(fallback["search_terms"])])
-                if len(voice.split()) >= 18:
-                    return {
-                        "title": str(d.get("title") or fallback["title"])[:95],
-                        "thumb_text": str(d.get("thumb_text") or fallback["thumb_text"])[:28].upper(),
-                        "caption": str(d.get("caption") or fallback["caption"]),
-                        "voiceover": voice,
-                        "search_terms": terms,
-                    }
-            except Exception as e:
-                log.warning("Model %s skipped: %s", model, str(e)[:120])
-                time.sleep(2)
-    except Exception as e:
-        log.warning("Gemini error: %s", e)
-    return fallback
-
-
-async def _edge_tts_stream(text, voice, rate, pitch, out_audio):
-    import edge_tts
-    comm = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
-    subs = []
-    with open(out_audio, "wb") as f:
-        async for chunk in comm.stream():
-            if chunk["type"] == "audio":
-                f.write(chunk["data"])
-            elif chunk["type"] == "WordBoundary":
-                s = chunk["offset"] / 10_000_000.0
-                d = chunk["duration"] / 10_000_000.0
-                subs.append((s, s + d, chunk["text"]))
-    return subs
-
-
-def make_voice_and_subs(text, niche):
-    if niche["id"] == "rhyme_hindi":
-        voice, rate, pitch = "hi-IN-SwaraNeural", "+4%", "+12Hz"
-    elif niche["id"] == "rhyme_english":
-        voice, rate, pitch = "en-US-AnaNeural", "+2%", "+8Hz"
-    else:
-        voice, rate, pitch = "hi-IN-MadhurNeural", "+8%", "+0Hz"
-
-    subs = []
-    for _ in range(2):
-        try:
-            subs = asyncio.run(_edge_tts_stream(text, voice, rate, pitch, OUT_AUDIO))
-            if os.path.exists(OUT_AUDIO) and os.path.getsize(OUT_AUDIO) > 1000:
-                break
-        except Exception as e:
-            log.warning("edge-tts retry: %s", e)
-
-    if not (os.path.exists(OUT_AUDIO) and os.path.getsize(OUT_AUDIO) > 1000):
-        from gtts import gTTS
-        gTTS(text=text, lang=niche["lang"]).save(OUT_AUDIO)
-
-    phrases = []
-    if subs:
-        buf, c_start, c_end = [], 0.0, 0.0
-        for s, e, w in subs:
-            if not buf:
-                c_start = s
-            buf.append(w)
-            c_end = max(e, s + 0.18)
-            if len(buf) >= 4 or any(p in w for p in ("।", "?", "!", ",", ".")):
-                phrases.append((c_start, c_end, " ".join(buf)))
-                buf = []
-        if buf:
-            phrases.append((c_start, c_end, " ".join(buf)))
-    return OUT_AUDIO, phrases
-
-
-def generate_bgm(duration_sec, is_kids, out_wav=OUT_BGM):
-    sr = 22050
-    total_samples = int((duration_sec + 2.0) * sr)
-    buf = array.array("h")
-
-    if is_kids:
-        # Cheerful playful C-major xylophone/music-box melody for kids rhymes
-        melody = [523.25, 659.25, 783.99, 659.25, 880.00, 783.99, 659.25, 587.33,
-                  523.25, 587.33, 659.25, 783.99, 1046.50, 783.99, 659.25, 523.25]
-        bass = [261.63, 261.63, 392.00, 392.00, 349.23, 349.23, 392.00, 261.63]
-        beat_len = 0.32
-        for i in range(total_samples):
-            t = i / sr
-            b_idx = int(t / beat_len)
-            bt = t - b_idx * beat_len
-            freq = melody[b_idx % len(melody)]
-            bfreq = bass[(b_idx // 2) % len(bass)]
-            env = math.exp(-bt * 8.5)
-            tone = (0.55 * math.sin(2 * math.pi * freq * t) + 0.2 * math.sin(4 * math.pi * freq * t)) * env
-            warm = 0.22 * math.sin(2 * math.pi * bfreq * t) * math.exp(-bt * 3.0)
-            val = int(max(-1.0, min(1.0, tone + warm)) * 13000)
-            buf.append(val)
-    else:
-        # Cinematic suspense drone + soft clock tick for puzzles & mysteries
-        for i in range(total_samples):
-            t = i / sr
-            drone = 0.45 * math.sin(2 * math.pi * 55.0 * t) + 0.25 * math.sin(2 * math.pi * 110.0 * t)
-            lfo = 0.6 + 0.4 * math.sin(2 * math.pi * 0.25 * t)
-            phase = t % 0.5
-            tick = math.exp(-phase * 45.0) * math.sin(2 * math.pi * 880.0 * t) * 0.35 if phase < 0.08 else 0.0
-            val = int(max(-1.0, min(1.0, drone * lfo + tick)) * 14000)
-            buf.append(val)
-
-    with wave.open(out_wav, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(buf.tobytes())
-    return out_wav
-
-
-def _fetch_pexels_video(query, used_ids):
-    key = os.environ.get("PEXELS_API_KEY", "").strip()
-    if not key:
-        return None
-    headers = {"Authorization": key, **UA}
-    for orient in ("portrait", ""):
-        try:
-            params = {"query": query, "per_page": 10}
-            if orient:
-                params["orientation"] = orient
-            r = requests.get("https://api.pexels.com/videos/search", headers=headers, params=params, timeout=20)
-            if r.status_code != 200:
+                return ImageFont.truetype(path, size)
+            except Exception:
                 continue
-            for v in r.json().get("videos", []):
-                vid = f"pexels_{v.get('id')}"
-                if vid in used_ids:
-                    continue
-                files = [f for f in v.get("video_files", []) if f.get("file_type") == "video/mp4" and f.get("link")]
-                if not files:
-                    continue
-                # Prefer 720p-1080p clips so download & render stay fast and crisp
-                files.sort(key=lambda f: abs((f.get("height") or 720) - 1280))
-                used_ids.add(vid)
-                return files[0]["link"]
-        except Exception as e:
-            log.warning("Pexels search warning (%s): %s", query, str(e)[:100])
+    return ImageFont.load_default()
+
+
+def parse_script_json(raw_text: str) -> Optional[dict]:
+    match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(0))
+        scenes = data.get("scenes", [])
+        if isinstance(scenes, list) and len(scenes) >= 3:
+            cleaned = []
+            for s in scenes[:7]:
+                txt = str(s.get("text", "")).strip()
+                kw = str(s.get("keyword", "abstract motion")).strip()
+                if txt:
+                    cleaned.append({"text": txt, "keyword": kw})
+            if len(cleaned) >= 3:
+                return {
+                    "title": str(data.get("title", "Daily Insight")).strip()[:90],
+                    "topic": str(data.get("topic", "general")).strip(),
+                    "scenes": cleaned,
+                }
+    except json.JSONDecodeError:
+        pass
     return None
 
 
-def _fetch_pixabay_video(query, used_ids):
-    key = os.environ.get("PIXABAY_API_KEY", "").strip()
-    if not key:
-        return None
-    try:
-        r = requests.get(
-            "https://pixabay.com/api/videos/",
-            params={"key": key, "q": query, "per_page": 10, "safesearch": "true"},
-            headers=UA,
-            timeout=20,
+def generate_script(topic_hint: str) -> dict:
+    prompt = (
+        f"Write a punchy, high-retention 30-to-40 second YouTube Shorts script about: '{topic_hint}'. "
+        "Return ONLY valid JSON with this exact schema:\n"
+        '{"title": "Short catchy title", "topic": "one word", "scenes": ['
+        '{"text": "One short spoken sentence (8-14 words).", "keyword": "2-3 word stock video search query"}'
+        "]}\n"
+        "Include 5 scenes. No emojis, no hashtags, no markdown fences."
+    )
+
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if gemini_key:
+        log.info("Generating script via Gemini API...")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}"
+        resp = http_request_with_retry(
+            "POST",
+            url,
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.85, "responseMimeType": "application/json"},
+            },
         )
-        if r.status_code != 200:
-            return None
-        for hit in r.json().get("hits", []):
-            vid = f"pixabay_{hit.get('id')}"
-            if vid in used_ids:
-                continue
-            vids = hit.get("videos", {})
-            link = (vids.get("medium") or vids.get("large") or vids.get("small") or {}).get("url")
-            if link:
-                used_ids.add(vid)
-                return link
-    except Exception as e:
-        log.warning("Pixabay search warning (%s): %s", query, str(e)[:100])
-    return None
-
-
-def _make_animated_fallback_clip(exe, idx, query, dur, is_kids):
-    """Fallback ONLY if both Pexels & Pixabay fail: fetches a colorful photo and turns it into a smooth moving zoom/pan clip."""
-    img_path = f"fallback_{idx}.jpg"
-    out_clip = f"norm_{idx}.mp4"
-    style = "bright Pixar 3D cartoon kids illustration colorful sunny" if is_kids else "cinematic HD photography dramatic lighting"
-    prompt = f"{query}, {style}, vertical 9:16, no text"
-    saved = False
-    for attempt in range(2):
-        url = f"https://image.pollinations.ai/prompt/{urllib.parse.quote(prompt)}?width={W}&height={H}&nologo=true&seed={int(time.time()) + idx * 31 + attempt}"
-        try:
-            r = requests.get(url, headers=UA, timeout=35)
-            if r.status_code == 200 and len(r.content) > 6000:
-                img = Image.open(BytesIO(r.content)).convert("RGB").resize((W, H))
-                img.save(img_path, "JPEG", quality=92)
-                saved = True
-                break
-        except Exception:
-            time.sleep(1.5)
-
-    if not saved:
-        # Vibrant gradient fallback so we NEVER get a dark blank screen
-        img = Image.new("RGB", (W, H), (255, 190, 40) if is_kids else (30, 45, 95))
-        draw = ImageDraw.Draw(img)
-        for y in range(H):
-            c = int(255 * y / H)
-            color = (255, max(80, 220 - c // 2), min(255, 60 + c // 2)) if is_kids else (20 + c // 8, 35 + c // 6, 90 + c // 4)
-            draw.line([(0, y), (W, y)], fill=color)
-        img.save(img_path, "JPEG", quality=90)
-
-    frames = max(24, int(dur * FPS))
-    zp = f"scale=1280:2276,zoompan=z='min(zoom+0.0018,1.25)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS},format=yuv420p"
-    subprocess.run([exe, "-y", "-hide_banner", "-loglevel", "error", "-loop", "1", "-i", img_path, "-t", f"{dur:.2f}", "-vf", zp, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-an", out_clip], check=True)
-    return out_clip
-
-
-def fetch_moving_clips(exe, search_terms, total_dur, is_kids):
-    n = len(search_terms)
-    clip_dur = max(3.5, total_dur / n)
-    used_ids = set()
-    generic_fallbacks = (
-        ["happy children playing", "cute puppy dog", "colorful balloons", "rainbow nature", "cute cat", "butterflies flowers"]
-        if is_kids else
-        ["abstract neon lights", "city night traffic", "galaxy stars space", "clock time", "ocean waves", "mystery forest"]
-    )
-
-    norm_clips = []
-    for i, term in enumerate(search_terms):
-        raw_path = f"raw_{i}.mp4"
-        norm_path = f"norm_{i}.mp4"
-        video_url = None
-
-        for q in (term, generic_fallbacks[i % len(generic_fallbacks)]):
-            video_url = _fetch_pexels_video(q, used_ids) or _fetch_pixabay_video(q, used_ids)
-            if video_url:
-                #!/usr/bin/env python3
-"""
-Razzverse SUPER MASTER v3
-- Real Moving Stock Videos (Pixabay + Coverr + Pexels + NASA + Animated Fallback)
-- Daily 2 Types of Copyright-Safe Nursery Rhymes (Hindi Balgeet + English Learning)
-- Auto High-CTR Thumbnail + Pop Subtitles + Smart BGM + Studio Audio Leveling
-- Clean JSON Webhook Delivery for Make.com
-"""
-import os, re, sys, math, json, time, wave, array, random, shutil, asyncio, logging, subprocess, urllib.parse
-from io import BytesIO
-from datetime import datetime, timezone
-import requests
-from PIL import Image, ImageDraw, ImageFont, ImageEnhance
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("razzverse-v3")
-
-W, H, FPS = 1080, 1920, 24
-CHANNEL_TAG = os.environ.get("CHANNEL_TAG", "@Razzverse").strip()
-DEFAULT_WEBHOOK = "https://hook.us2.make.com/dvt7x9d1fceu5vbr43snt0w8tyysw0dg"
-OUT_VIDEO = "razzverse_short.mp4"
-OUT_THUMB = "thumbnail.jpg"
-OUT_META = "metadata.json"
-WORK_DIR = "tmp_work"
-UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-
-SPACE_KEYWORDS = ("star", "moon", "space", "planet", "galaxy", "earth", "sky", "cosmos", "rocket", "sun", "universe")
-
-# 0 & 1 = Daily Two Types of Nursery Rhymes | 2-6 = Viral Faceless Niches
-NICHES = [
-    {"id": "rhyme_hindi", "name": "Hindi Kids Nursery Rhyme & Action Song (बालगीत)", "is_kids": True, "lang": "hi"},
-    {"id": "rhyme_english", "name": "English Nursery Rhyme, Counting & Animal Song", "is_kids": True, "lang": "en"},
-    {"id": "brain_puzzle", "name": "Brain Puzzles, Detective Riddles & IQ Mind Training", "is_kids": False, "lang": "hi"},
-    {"id": "psychology", "name": "Psychology & Dark Mind Tricks", "is_kids": False, "lang": "hi"},
-    {"id": "dark_history", "name": "Dark History & Untold Mysteries", "is_kids": False, "lang": "hi"},
-    {"id": "science_facts", "name": "Bizarre Science & Shocking Facts", "is_kids": False, "lang": "hi"},
-    {"id": "success_laws", "name": "Success, Money & Power Laws", "is_kids": False, "lang": "hi"},
-]
-
-FALLBACK_SCRIPTS = {
-    "rhyme_hindi": {
-        "title": "Chuk Chuk Chali Railgaadi! 🚂 Fun Hindi Kids Rhyme #hindirhymes #shorts",
-        "thumb_text": "CHUK CHUK RAIL!",
-        "tags": "hindi rhymes,kids songs,balgeet,nursery rhymes,kids shorts,children poems",
-        "caption": "Bacchon ke liye mazedaar naya Hindi Balgeet! 🚂✨ Like aur Subscribe karein! #hindirhymes #nurseryrhymes #kidssongs #balgeet #shorts",
-        "voiceover": (
-            "छुक छुक करती रेल चली, रंग बिरंगी खेल चली! "
-            "आगे इंजन सीटी मारे, पीछे डिब्बे नाचें सारे! "
-            "पप्पू बंदर बैठा आगे, हाथी राजा पीछे भागे! "
-            "हरा सिग्नल जब है आता, इंजन झट से दौड़ लगाता! "
-            "लाल बत्ती पर रुकती गाड़ी, हँसती खेलती दुनिया सारी! "
-            "बोलो बच्चों छुक छुक छुक, चलो चलें हम घूमने सब!"
-        ),
-        "search_terms": [
-            "colorful toy train kids",
-            "happy children playing",
-            "cute monkey animal",
-            "baby elephant walking",
-            "colorful balloons kids",
-            "children laughing park",
-        ],
-    },
-    "rhyme_english": {
-        "title": "Jump & Count 1 to 5! 🐰 Fun Animal Nursery Rhyme #nurseryrhymes #shorts",
-        "thumb_text": "COUNT 1 TO 5!",
-        "tags": "nursery rhymes,kids learning,counting song,baby songs,toddler rhymes,shorts",
-        "caption": "Sing, jump, and count from 1 to 5 with cute animals! 🐰🎵 #nurseryrhymes #kidssongs #learning #preschool #shorts",
-        "voiceover": (
-            "One little bunny hopping in the sun, clap your hands and let us have some fun! "
-            "Two yellow ducklings swimming in the pond, quack quack quack all day long! "
-            "Three happy puppies wagging every tail, running down the sunny garden trail! "
-            "Four bright butterflies dancing in the sky, flapping pretty wings way up high! "
-            "Five shining stars twinkling in the night, count with me, one two three four five!"
-        ),
-        "search_terms": [
-            "cute bunny rabbit",
-            "yellow ducklings swimming",
-            "happy puppies grass",
-            "colorful butterfly flower",
-            "twinkling night stars",
-            "happy kids clapping",
-        ],
-    },
-    "default": {
-        "title": "Sirf 1% Genius Hi Ye Paheli Suljha Sakte Hain! 🧠 #shorts #razzverse",
-        "thumb_text": "1% GENIUS TEST!",
-        "tags": "hindi paheli,brain puzzle,riddles,iq test,detective riddle,razzverse,shorts",
-        "caption": "Kya aapne sahi jawab pakda? Comment mein batao! 🧠🔥 #razzverse #paheli #riddles #iqtest #shorts",
-        "voiceover": (
-            "सिर्फ एक प्रतिशत जीनियस ही इस जासूसी पहेली का सही जवाब दे सकते हैं! ध्यान से सुनो। "
-            "एक अमीर आदमी अपने घर में मृत पाया गया। पुलिस ने तीन लोगों से पूछताछ की। "
-            "रसोइए ने कहा वो नाश्ता बना रहा था। माली ने कहा वो पौधों को पानी दे रहा था। "
-            "और नौकरानी ने कहा वो रविवार की सुबह डाक बॉक्स से चिट्ठियाँ ला रही थी। "
-            "जासूस ने तुरंत नौकरानी को गिरफ्तार कर लिया! बताओ क्यों? "
-            "सोचो... तीन, दो, एक! क्योंकि रविवार को डाक नहीं आती! क्या आपने सही पहचाना? कमेंट करो!"
-        ),
-        "search_terms": [
-            "detective mystery night",
-            "glowing brain technology",
-            "magnifying glass clues",
-            "vintage mailbox rain",
-            "clock ticking macro",
-            "person thinking dark",
-        ],
-    },
-}
-
-
-def reset_workspace():
-    if os.path.exists(WORK_DIR):
-        shutil.rmtree(WORK_DIR, ignore_errors=True)
-    os.makedirs(WORK_DIR, exist_ok=True)
-
-
-def wpath(filename):
-    return os.path.join(WORK_DIR, filename)
-
-
-def ffmpeg_exe():
-    try:
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        return shutil.which("ffmpeg") or "ffmpeg"
-
-
-def get_audio_duration(exe, path):
-    p = subprocess.run([exe, "-hide_banner", "-i", path], capture_output=True, text=True, errors="replace")
-    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", p.stderr)
-    return (int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))) if m else 35.0
-
-
-def build_prompt(niche):
-    nid = niche["id"]
-    if nid == "rhyme_hindi":
-        topics = [
-            "a playful wooden toy horse galloping through a village fair",
-            "a colorful chuk-chuk toy train with funny jungle animals",
-            "dancing raindrops, paper boats, and happy peacocks",
-            "a twinkling moon, stars, and a sleepy little kitten",
-            "a cheerful little fish swimming in a sparkling river",
-            "a friendly elephant and a naughty monkey eating mangoes",
-            "a rainbow kite flying high with singing birds",
-        ]
-        topic = random.choice(topics)
-        return f"""Write a 100% ORIGINAL, super catchy 35-second Hindi Nursery Rhyme (Balgeet) for young kids about: {topic}.
-Do NOT copy any existing movie song or copyrighted lyrics. Invent fresh, simple, bouncy rhyming lines in Devanagari Hindi (65-85 words) that kids love to repeat. No emojis inside voiceover.
-Provide 6 joyful, concrete English 'search_terms' (2-3 words each) that will find bright stock videos on Pixabay/Coverr (e.g., "happy puppy playing", "colorful balloons", "horse running grass").
-Provide 'thumb_text': 2 to 4 short punchy ALL-CAPS Hinglish words for the video thumbnail (e.g., "NANHA GHODA!").
-Provide 'tags': comma-separated YouTube SEO tags (6-8 tags).
-Return ONLY valid JSON:
-{{"title": "Catchy Hinglish Kids Rhyme Title #hindirhymes #shorts", "thumb_text": "SHORT HOOK!", "tags": "tag1,tag2,tag3", "voiceover": "Original Hindi rhyme...", "caption": "Fun description with 5 kids hashtags", "search_terms": ["term1","term2","term3","term4","term5","term6"]}}"""
-
-    if nid == "rhyme_english":
-        topics = [
-            "counting 1 to 5 with cute jumping animals",
-            "learning rainbow colors with fruits and balloons",
-            "happy animal sounds on a sunny farm",
-            "wheels, boats, and airplanes zooming around",
-            "brushing teeth and smiling every morning",
-            "twinkling stars, sun, and fluffy clouds",
-            "clapping hands, jumping, and dancing around",
-        ]
-        topic = random.choice(topics)
-        return f"""Write a 100% ORIGINAL, joyful 35-second English Nursery Rhyme & learning song for toddlers about: {topic}.
-Use simple, bouncy rhyming couplets (65-85 words). No emojis inside voiceover.
-Provide 6 vivid English 'search_terms' (2-3 words each) that match bright kids/animal/nature stock videos on Pixabay/Coverr.
-Provide 'thumb_text': 2 to 4 short punchy ALL-CAPS English words for the thumbnail (e.g., "COUNT WITH ME!").
-Provide 'tags': comma-separated YouTube SEO tags (6-8 tags).
-Return ONLY valid JSON:
-{{"title": "Catchy English Kids Song Title #nurseryrhymes #shorts", "thumb_text": "SHORT HOOK!", "tags": "tag1,tag2,tag3", "voiceover": "Original English rhyme...", "caption": "Fun description with 5 kids hashtags", "search_terms": ["term1","term2","term3","term4","term5","term6"]}}"""
-
-    is_puzzle = (nid == "brain_puzzle")
-    style = (
-        "Write an interactive detective riddle / IQ test with a 3-second hook ('सिर्फ 1% जीनियस ही...'), clues, a 3-2-1 countdown, and a clever reveal."
-        if is_puzzle else
-        "Start with a 3-second shocking hook, fast pacing, and end with a mind-blowing twist."
-    )
-    return f"""You are a viral YouTube Shorts creator for 'Razzverse'. Niche: {niche['name']}.
-{style}
-Write 'voiceover' in natural spoken Hindi (Devanagari script, ~90 words, no emojis/hashtags inside voiceover).
-Provide 6 cinematic English 'search_terms' (2-3 words each) that match stock video clips on Pixabay/Coverr.
-Provide 'thumb_text': 2 to 4 short punchy ALL-CAPS Hinglish words for the thumbnail.
-Provide 'tags': comma-separated YouTube SEO tags (6-8 tags).
-Return ONLY valid JSON:
-{{"title": "Catchy Hinglish Title #shorts #razzverse", "thumb_text": "SHORT HOOK!", "tags": "tag1,tag2,tag3", "voiceover": "Spoken Hindi script...", "caption": "Engaging caption with 5 hashtags", "search_terms": ["term1","term2","term3","term4","term5","term6"]}}"""
-
-
-def get_script(niche):
-    fallback = FALLBACK_SCRIPTS.get(niche["id"], FALLBACK_SCRIPTS["default"])
-    raw_key = os.environ.get("GEMINI_API_KEY", "")
-    m = re.search(r"AIza[0-9A-Za-z\-_]{35}", raw_key)
-    key = m.group(0) if m else raw_key.strip()
-    if not key:
-        log.warning("GEMINI_API_KEY missing; using built-in fallback script.")
-        return fallback
-
-    prompt = build_prompt(niche)
-    try:
-        from google import genai
-        client = genai.Client(api_key=key)
-        for model in ["gemini-2.5-flash", "gemini-2.0-flash"]:
+        if resp and resp.status_code == 200:
             try:
-                log.info("Generating script via %s for [%s]...", model, niche["id"])
-                res = client.models.generate_content(
-                    model=model,
-                    contents=prompt,
-                    config={"response_mime_type": "application/json"},
-                )
-                t = re.sub(r"^```(?:json)?\s*|\s*```$", "", (res.text or "").strip(), flags=re.MULTILINE).strip()
-                d = json.loads(t[t.find("{"):t.rfind("}") + 1])
-                voice = re.sub(r"[#*_`~<>\[\]{}|]", "", str(d.get("voiceover") or "")).strip()
-                terms = [str(x).strip() for x in (d.get("search_terms") or []) if str(x).strip()][:6]
-                while len(terms) < 6:
-                    terms.append(fallback["search_terms"][len(terms) % len(fallback["search_terms"])])
-                if len(voice.split()) >= 18:
-                    return {
-                        "title": str(d.get("title") or fallback["title"])[:95],
-                        "thumb_text": str(d.get("thumb_text") or fallback["thumb_text"])[:28].upper(),
-                        "tags": str(d.get("tags") or fallback["tags"]),
-                        "caption": str(d.get("caption") or fallback["caption"]),
-                        "voiceover": voice,
-                        "search_terms": terms,
-                    }
-            except Exception as e:
-                log.warning("Model %s skipped: %s", model, str(e)[:120])
-                time.sleep(2)
-    except Exception as e:
-        log.warning("Gemini error: %s", e)
-    return fallback
+                text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                parsed = parse_script_json(text)
+                if parsed:
+                    log.info("Gemini script ready: %s", parsed["title"])
+                    return parsed
+            except Exception as exc:
+                log.warning("Gemini parse failed: %s", exc)
+
+    openai_key = os.getenv("OPENAI_API_KEY", "").strip() or os.getenv("GROQ_API_KEY", "").strip()
+    openai_base = os.getenv(
+        "OPENAI_BASE_URL",
+        "https://api.groq.com/openai/v1" if os.getenv("GROQ_API_KEY") else "https://api.openai.com/v1",
+    ).rstrip("/")
+    openai_model = os.getenv(
+        "OPENAI_MODEL",
+        "llama-3.3-70b-versatile" if os.getenv("GROQ_API_KEY") else "gpt-4o-mini",
+    )
+    if openai_key:
+        log.info("Generating script via OpenAI-compatible API (%s)...", openai_model)
+        resp = http_request_with_retry(
+            "POST",
+            f"{openai_base}/chat/completions",
+            headers={"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"},
+            json={
+                "model": openai_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.85,
+            },
+        )
+        if resp and resp.status_code == 200:
+            try:
+                text = resp.json()["choices"][0]["message"]["content"]
+                parsed = parse_script_json(text)
+                if parsed:
+                    log.info("LLM script ready: %s", parsed["title"])
+                    return parsed
+            except Exception as exc:
+                log.warning("LLM parse failed: %s", exc)
+
+    log.warning("Using built-in evergreen fallback script.")
+    return random.choice(FALLBACK_SCRIPTS)
 
 
-async def _edge_tts_stream(text, voice, rate, pitch, out_audio):
+async def _edge_tts_save(text: str, out_path: Path, voice: str) -> None:
     import edge_tts
-    comm = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
-    subs = []
-    with open(out_audio, "wb") as f:
-        async for chunk in comm.stream():
-            if chunk["type"] == "audio":
-                f.write(chunk["data"])
-            elif chunk["type"] == "WordBoundary":
-                s = chunk["offset"] / 10_000_000.0
-                d = chunk["duration"] / 10_000_000.0
-                subs.append((s, s + d, chunk["text"]))
-    return subs
+
+    communicate = edge_tts.Communicate(text, voice, rate="+5%")
+    await communicate.save(str(out_path))
 
 
-def make_voice_and_subs(text, niche):
-    out_audio = wpath("voice.mp3")
-    if niche["id"] == "rhyme_hindi":
-        voice, rate, pitch = "hi-IN-SwaraNeural", "+4%", "+12Hz"
-    elif niche["id"] == "rhyme_english":
-        voice, rate, pitch = "en-US-AnaNeural", "+2%", "+6Hz"
-    else:
-        voice, rate, pitch = "hi-IN-MadhurNeural", "+8%", "+0Hz"
+def synthesize_voice(text: str, out_path: Path, voice: str = "en-US-AndrewNeural") -> float:
+    try:
+        asyncio.run(_edge_tts_save(text, out_path, voice))
+        if out_path.exists() and out_path.stat().st_size > 1000:
+            return get_audio_duration(out_path)
+    except Exception as exc:
+        log.warning("Edge-TTS failed (%s), falling back to gTTS...", exc)
 
-    subs = []
-    for _ in range(2):
-        try:
-            subs = asyncio.run(_edge_tts_stream(text, voice, rate, pitch, out_audio))
-            if os.path.exists(out_audio) and os.path.getsize(out_audio) > 1000:
-                break
-        except Exception as e:
-            log.warning("edge-tts retry: %s", e)
-
-    if not (os.path.exists(out_audio) and os.path.getsize(out_audio) > 1000):
+    try:
         from gtts import gTTS
-        gTTS(text=text, lang=niche["lang"]).save(out_audio)
 
-    phrases = []
-    if subs:
-        buf, c_start, c_end = [], 0.0, 0.0
-        for s, e, w in subs:
-            if not buf:
-                c_start = s
-            buf.append(w)
-            c_end = max(e, s + 0.18)
-            if len(buf) >= 4 or any(p in w for p in ("।", "?", "!", ",", ".")):
-                phrases.append((c_start, c_end, " ".join(buf)))
-                buf = []
-        if buf:
-            phrases.append((c_start, c_end, " ".join(buf)))
-    return out_audio, phrases
+        tts = gTTS(text=text, lang="en", slow=False)
+        tts.save(str(out_path))
+        if out_path.exists() and out_path.stat().st_size > 1000:
+            return get_audio_duration(out_path)
+    except Exception as exc:
+        log.warning("gTTS failed (%s), generating timed silent track...", exc)
+
+    est_dur = max(2.5, min(6.0, len(text.split()) * 0.42))
+    run_cmd(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+            "-t", f"{est_dur:.2f}", "-c:a", "libmp3lame", str(out_path),
+        ],
+        timeout=20,
+    )
+    return est_dur
 
 
-def generate_bgm(duration_sec, is_kids):
-    out_wav = wpath("bgm.wav")
-    sr = 22050
-    total_samples = int((duration_sec + 2.0) * sr)
-    buf = array.array("h")
+def fetch_pexels_video(keyword: str, dest: Path) -> bool:
+    api_key = os.getenv("PEXELS_API_KEY", "").strip()
+    if not api_key:
+        return False
+    resp = http_request_with_retry(
+        "GET",
+        "https://api.pexels.com/v1/videos/search",
+        headers={"Authorization": api_key},
+        params={"query": keyword, "orientation": "portrait", "per_page": 8},
+    )
+    if not resp or resp.status_code != 200:
+        return False
+    videos = resp.json().get("videos", [])
+    if not videos:
+        return False
+    random.shuffle(videos)
+    for vid in videos[:3]:
+        files = vid.get("video_files", [])
+        mp4s = [f for f in files if f.get("file_type") == "video/mp4" and f.get("link")]
+        mp4s.sort(key=lambda x: abs((x.get("height") or 1080) - 1920))
+        if mp4s and download_file(mp4s[0]["link"], dest):
+            return True
+    return False
 
-    if is_kids:
-        # Playful C-major xylophone + warm bass melody for kids rhymes
-        melody = [
-            523.25, 659.25, 783.99, 659.25, 880.00, 783.99, 659.25, 587.33,
-            523.25, 587.33, 659.25, 783.99, 1046.50, 783.99, 659.25, 523.25,
+
+def fetch_pixabay_video(keyword: str, dest: Path) -> bool:
+    api_key = os.getenv("PIXABAY_API_KEY", "").strip()
+    if not api_key:
+        return False
+    resp = http_request_with_retry(
+        "GET",
+        "https://pixabay.com/api/videos/",
+        params={"key": api_key, "q": keyword, "per_page": 8, "safesearch": "true"},
+    )
+    if not resp or resp.status_code != 200:
+        return False
+    hits = resp.json().get("hits", [])
+    if not hits:
+        return False
+    random.shuffle(hits)
+    for hit in hits[:3]:
+        vids = hit.get("videos", {})
+        for quality in ("medium", "large", "small"):
+            url = vids.get(quality, {}).get("url")
+            if url and download_file(url, dest):
+                return True
+    return False
+
+
+def fetch_pexels_photo(keyword: str, dest: Path) -> bool:
+    api_key = os.getenv("PEXELS_API_KEY", "").strip()
+    if not api_key:
+        return False
+    resp = http_request_with_retry(
+        "GET",
+        "https://api.pexels.com/v1/search",
+        headers={"Authorization": api_key},
+        params={"query": keyword, "orientation": "portrait", "per_page": 8},
+    )
+    if not resp or resp.status_code != 200:
+        return False
+    photos = resp.json().get("photos", [])
+    if not photos:
+        return False
+    photo = random.choice(photos[:5])
+    url = photo.get("src", {}).get("large2x") or photo.get("src", {}).get("large")
+    return bool(url and download_file(url, dest))
+
+
+def fetch_pixabay_photo(keyword: str, dest: Path) -> bool:
+    api_key = os.getenv("PIXABAY_API_KEY", "").strip()
+    if not api_key:
+        return False
+    resp = http_request_with_retry(
+        "GET",
+        "https://pixabay.com/api/",
+        params={"key": api_key, "q": keyword, "image_type": "photo", "per_page": 8, "safesearch": "true"},
+    )
+    if not resp or resp.status_code != 200:
+        return False
+    hits = resp.json().get("hits", [])
+    if not hits:
+        return False
+    hit = random.choice(hits[:5])
+    url = hit.get("largeImageURL") or hit.get("webformatURL")
+    return bool(url and download_file(url, dest))
+
+
+def create_procedural_image(dest: Path, scene_idx: int) -> None:
+    palettes = [
+        ((15, 23, 42), (30, 58, 138)),
+        ((24, 24, 27), (88, 28, 135)),
+        ((17, 24, 39), (6, 95, 70)),
+        ((30, 27, 75), (157, 23, 77)),
+        ((12, 10, 9), (120, 53, 15)),
+    ]
+    c1, c2 = palettes[scene_idx % len(palettes)]
+    img = Image.new("RGB", (WIDTH, HEIGHT))
+    draw = ImageDraw.Draw(img)
+    for y in range(HEIGHT):
+        t = y / (HEIGHT - 1)
+        r = int(c1[0] * (1 - t) + c2[0] * t)
+        g = int(c1[1] * (1 - t) + c2[1] * t)
+        b = int(c1[2] * (1 - t) + c2[2] * t)
+        draw.line([(0, y), (WIDTH, y)], fill=(r, g, b))
+    img.save(dest, "JPEG", quality=92)
+
+
+def acquire_scene_media(keyword: str, work_dir: Path, scene_idx: int) -> Tuple[Path, str]:
+    vid_path = work_dir / f"scene_{scene_idx}_raw.mp4"
+    img_path = work_dir / f"scene_{scene_idx}_raw.jpg"
+
+    if fetch_pexels_video(keyword, vid_path):
+        log.info("Scene %d media: Pexels Video (%s)", scene_idx, keyword)
+        return vid_path, "video"
+    if fetch_pixabay_video(keyword, vid_path):
+        log.info("Scene %d media: Pixabay Video (%s)", scene_idx, keyword)
+        return vid_path, "video"
+    if fetch_pexels_photo(keyword, img_path):
+        log.info("Scene %d media: Pexels Photo + Ken Burns (%s)", scene_idx, keyword)
+        return img_path, "image"
+    if fetch_pixabay_photo(keyword, img_path):
+        log.info("Scene %d media: Pixabay Photo + Ken Burns (%s)", scene_idx, keyword)
+        return img_path, "image"
+
+    log.warning("Scene %d media: Procedural fallback (%s)", scene_idx, keyword)
+    create_procedural_image(img_path, scene_idx)
+    return img_path, "image"
+
+
+def render_caption_overlay(text: str, out_png: Path) -> None:
+    overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = find_bold_font(62)
+
+    words = text.split()
+    lines: List[str] = []
+    current = ""
+    for w in words:
+        test = f"{current} {w}".strip()
+        bbox = draw.textbbox((0, 0), test, font=font)
+        if bbox[2] - bbox[0] <= 880:
+            current = test
+        else:
+            if current:
+                lines.append(current)
+            current = w
+    if current:
+        lines.append(current)
+
+    line_height = 82
+    total_h = len(lines) * line_height
+    start_y = int(HEIGHT * 0.68) - total_h // 2
+
+    pad_x, pad_y = 36, 24
+    max_line_w = max((draw.textbbox((0, 0), ln, font=font)[2] for ln in lines), default=200)
+    box_left = (WIDTH - max_line_w) // 2 - pad_x
+    box_right = (WIDTH + max_line_w) // 2 + pad_x
+    box_top = start_y - pad_y
+    box_bottom = start_y + total_h + pad_y - 10
+    draw.rounded_rectangle([box_left, box_top, box_right, box_bottom], radius=26, fill=(10, 12, 18, 175))
+
+    for idx, line in enumerate(lines):
+        bbox = draw.textbbox((0, 0), line, font=font)
+        lw = bbox[2] - bbox[0]
+        x = (WIDTH - lw) // 2
+        y = start_y + idx * line_height
+        draw.text((x, y), line, font=font, fill=(255, 255, 255, 255), stroke_width=4, stroke_fill=(0, 0, 0, 230))
+
+    overlay.save(out_png, "PNG")
+
+
+def render_scene_clip(asset: SceneAsset, work_dir: Path, scene_idx: int) -> Optional[Path]:
+    caption_png = work_dir / f"caption_{scene_idx}.png"
+    render_caption_overlay(asset.text, caption_png)
+    out_clip = work_dir / f"scene_{scene_idx}_final.mp4"
+    dur = asset.duration + 0.25
+
+    if asset.media_type == "video":
+        filter_complex = (
+            f"[0:v]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+            f"crop={WIDTH}:{HEIGHT},setsar=1,fps={FPS},"
+            f"eq=brightness=-0.04:contrast=1.06[bg];"
+            f"[bg][1:v]overlay=0:0:shortest=1[v]"
+        )
+        cmd = [
+            "ffmpeg", "-y",
+            "-stream_loop", "-1", "-i", str(asset.media_path),
+            "-loop", "1", "-i", str(caption_png),
+            "-i", str(asset.audio_path),
+            "-filter_complex", filter_complex,
+            "-map", "[v]", "-map", "2:a",
+            "-t", f"{dur:.2f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+            str(out_clip),
         ]
-        bass = [261.63, 261.63, 392.00, 392.00, 349.23, 349.23, 392.00, 261.63]
-        beat_len = 0.30
-        for i in range(total_samples):
-            t = i / sr
-            b_idx = int(t / beat_len)
-            bt = t - b_idx * beat_len
-            freq = melody[b_idx % len(melody)]
-            bfreq = bass[(b_idx // 2) % len(bass)]
-            env = math.exp(-bt * 8.5)
-            tone = (0.55 * math.sin(2 * math.pi * freq * t) + 0.20 * math.sin(4 * math.pi * freq * t)) * env
-            warm = 0.24 * math.sin(2 * math.pi * bfreq * t) * math.exp(-bt * 3.0)
-            val = int(max(-1.0, min(1.0, tone + warm)) * 13000)
-            buf.append(val)
     else:
-        # Deep cinematic suspense drone + soft puzzle clock pulse
-        for i in range(total_samples):
-            t = i / sr
-            drone = 0.45 * math.sin(2 * math.pi * 55.0 * t) + 0.25 * math.sin(2 * math.pi * 110.0 * t)
-            lfo = 0.6 + 0.4 * math.sin(2 * math.pi * 0.25 * t)
-            phase = t % 0.5
-            tick = math.exp(-phase * 45.0) * math.sin(2 * math.pi * 880.0 * t) * 0.35 if phase < 0.08 else 0.0
-            val = int(max(-1.0, min(1.0, drone * lfo + tick)) * 14000)
-            buf.append(val)
-
-    with wave.open(out_wav, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(buf.tobytes())
-    return out_wav
-
-
-# --- 4-API REAL MOVING STOCK VIDEO FETCHERS ---
-
-def _fetch_pixabay_video(query, used_ids):
-    key = os.environ.get("PIXABAY_API_KEY", "").strip()
-    if not key:
-        return None
-    try:
-        r = requests.get(
-            "https://pixabay.com/api/videos/",
-            params={"key": key, "q": query, "per_page": 10, "safesearch": "true"},
-            headers=UA,
-            timeout=20,
+        frames = max(30, int(dur * FPS))
+        zoom_dir = "min(zoom+0.0012,1.18)" if scene_idx % 2 == 0 else "if(lte(zoom,1.0),1.18,max(1.0,zoom-0.0012))"
+        filter_complex = (
+            f"[0:v]scale=1440:2560:force_original_aspect_ratio=increase,"
+            f"crop=1440:2560,setsar=1,"
+            f"zoompan=z='{zoom_dir}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
+            f"eq=brightness=-0.03:contrast=1.05[bg];"
+            f"[bg][1:v]overlay=0:0:shortest=1[v]"
         )
-        if r.status_code != 200:
-            return None
-        for hit in r.json().get("hits", []):
-            vid = f"pixabay_{hit.get('id')}"
-            if vid in used_ids:
-                continue
-            vids = hit.get("videos", {})
-            link = (vids.get("medium") or vids.get("large") or vids.get("small") or {}).get("url")
-            if link:
-                used_ids.add(vid)
-                return link
-    except Exception as e:
-        log.warning("Pixabay warning (%s): %s", query, str(e)[:100])
-    return None
-
-
-def _fetch_coverr_video(query, used_ids):
-    key = os.environ.get("COVERR_API_KEY", "").strip()
-    if not key:
-        return None
-    try:
-        r = requests.get(
-            "https://api.coverr.co/videos",
-            headers={"x-api-key": key, **UA},
-            params={"query": query, "urls": "true", "page_size": 10},
-            timeout=20,
-        )
-        if r.status_code != 200:
-            return None
-        for hit in r.json().get("hits", []):
-            vid = f"coverr_{hit.get('id')}"
-            if vid in used_ids:
-                continue
-            urls = hit.get("urls") or {}
-            link = urls.get("mp4_download") or urls.get("mp4")
-            if link:
-                used_ids.add(vid)
-                return link
-    except Exception as e:
-        log.warning("Coverr warning (%s): %s", query, str(e)[:100])
-    return None
-
-
-def _fetch_pexels_video(query, used_ids):
-    key = os.environ.get("PEXELS_API_KEY", "").strip()
-    if not key:
-        return None
-    headers = {"Authorization": key, **UA}
-    for orient in ("portrait", ""):
-        try:
-            params = {"query": query, "per_page": 10}
-            if orient:
-                params["orientation"] = orient
-            r = requests.get("https://api.pexels.com/videos/search", headers=headers, params=params, timeout=20)
-            if r.status_code != 200:
-                continue
-            for v in r.json().get("videos", []):
-                vid = f"pexels_{v.get('id')}"
-                if vid in used_ids:
-                    continue
-                files = [f for f in v.get("video_files", []) if f.get("file_type") == "video/mp4" and f.get("link")]
-                if not files:
-                    continue
-                files.sort(key=lambda f: abs((f.get("height") or 720) - 1280))
-                used_ids.add(vid)
-                return files[0]["link"]
-        except Exception as e:
-            log.warning("Pexels warning (%s): %s", query, str(e)[:100])
-    return None
-
-
-def _fetch_nasa_video(query, used_ids):
-    """Zero-API-key public domain space/sky/star videos."""
-    if not any(k in query.lower() for k in SPACE_KEYWORDS):
-        return None
-    try:
-        r = requests.get(
-            "https://images-api.nasa.gov/search",
-            params={"q": query, "media_type": "video", "page_size": 5},
-            headers=UA,
-            timeout=20,
-        )
-        if r.status_code != 200:
-            return None
-        for item in r.json().get("collection", {}).get("items", []):
-            nasa_id = (item.get("data") or [{}])[0].get("nasa_id")
-            if not nasa_id or f"nasa_{nasa_id}" in used_ids:
-                continue
-            assets = requests.get(
-                f"https://images-api.nasa.gov/asset/{urllib.parse.quote(nasa_id)}",
-                headers=UA,
-                timeout=15,
-            )
-            if assets.status_code != 200:
-                continue
-            mp4s = [
-                a.get("href") for a 
-   
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", str(asset.media_path),
+            "-loop", "1", "-i", str(caption_png),
+  
