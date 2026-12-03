@@ -18,11 +18,11 @@ Requirements:
   pip install -r requirements.txt
 
 Examples:
-  python razzverse_v3.py --offline
-  python razzverse_v3.py --topic "self respect" --language hi
-  python razzverse_v3.py --topic "discipline" --language en --voice en-US-AndrewNeural
-  python razzverse_v3.py --offline --no-voice
-  python razzverse_v3.py --offline --style cinematic-cartoon --quality high
+python razzverse_v3.py --offline
+python razzverse_v3.py --topic "self respect" --language hi
+python razzverse_v3.py --topic "discipline" --language en --voice en-US-AndrewNeural
+python razzverse_v3.py --offline --no-voice
+python razzverse_v3.py --offline --style cinematic-cartoon --quality high
 
 This makes animated illustrated videos, not AI-generated full-motion 3D animation.
 """
